@@ -75,6 +75,26 @@ def last_level():
     return None
 
 
+def hal_power():
+    """What the phone actually sends to the speaker, after every effect (the meter app's
+    Visualizer sits before Fine Volume's effect, so it can't hear the cut). Median of the
+    last half second of the audio output's own signal power log, in dB."""
+    out = sh("dumpsys media.audio_flinger")
+    for block in out.split("Output thread")[1:]:
+        i = block.find("Signal power history (resolution: 50.0 ms)")
+        if i < 0:
+            continue
+        vals = []
+        for line in block[i:].splitlines()[1:]:
+            if not re.match(r"\s+\d\d-\d\d ", line):
+                break
+            vals += [float(x) for x in re.findall(r"-?\d+\.\d", line.split(": ", 1)[1])]
+        if len(vals) >= 5:
+            last = sorted(vals[-10:])
+            return last[len(last) // 2]
+    return None
+
+
 def meter_rms(seconds=1.4):
     """Average loudness over the last readings, in dB (mB / 100)."""
     mark = logcat_len()
@@ -215,9 +235,10 @@ def main():
             time.sleep(0.6)
             lv = last_level()
             rms = meter_rms()
+            hal = hal_power()
             truth = phone_music_index()
             row = {"level": lv[0], "total": lv[1], "step": lv[2], "cut_db": lv[3],
-                   "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms}
+                   "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms, "hal_db": hal}
             rows.append(row)
             if row["cut_db"] < -0.5 and not os.path.exists(os.path.join(OUT, "audio_flinger_mid.txt")):
                 # The effect chain while a cut is on: is the meter after the cut?
@@ -251,12 +272,15 @@ def main():
     results["rows"] = rows
     measured = [r for r in rows if r["rms_db"] is not None]
     results["checks"]["meter_works"] = len(measured) >= len(rows) - 1
+    hal_rows = [r for r in rows if r.get("hal_db") is not None]
+    results["checks"]["speaker_meter_works"] = len(hal_rows) >= len(rows) - 1
     rises = []
-    for a, b in zip(measured, measured[1:]):
+    for a, b in zip(hal_rows, hal_rows[1:]):
         if b["level"] == a["level"] + 1:
-            rises.append(b["rms_db"] - a["rms_db"])
+            rises.append(round(b["hal_db"] - a["hal_db"], 2))
     results["rises_db"] = rises
-    results["checks"]["each_step_louder"] = bool(rises) and min(rises) > 0.05
+    # Every press up is audibly louder at the speaker, in-between levels included
+    results["checks"]["each_step_louder"] = bool(rises) and min(rises) >= 0.3
     results["checks"]["steps_set"] = all(
         r["step"] == r["phone_step_logged"] for r in rows)
     in_between = [r for r in rows if r["cut_db"] < -0.05]
@@ -265,7 +289,7 @@ def main():
     # Someone else changes the volume (the stock panel, a headset)
     mark = logcat_len()
     sh("cmd media_session volume --stream 3 --set 3")
-    time.sleep(2)
+    time.sleep(5)
     followed = any("outside change to step 3" in l for l in logcat_since(mark))
     results["checks"]["follows_outside_change"] = followed
 
@@ -302,10 +326,10 @@ def main():
             time.sleep(1)
             per_rows = walk("per-app", split + 1)
     results["per_app_rows"] = per_rows
-    pr = [r for r in per_rows if r["rms_db"] is not None]
-    per_rises = [b["rms_db"] - a["rms_db"] for a, b in zip(pr, pr[1:]) if b["level"] == a["level"] + 1]
+    pr = [r for r in per_rows if r.get("hal_db") is not None]
+    per_rises = [round(b["hal_db"] - a["hal_db"], 2) for a, b in zip(pr, pr[1:]) if b["level"] == a["level"] + 1]
     results["per_app_rises_db"] = per_rises
-    results["checks"]["per_app_each_step_louder"] = bool(per_rises) and min(per_rises) > 0.05
+    results["checks"]["per_app_each_step_louder"] = bool(per_rises) and min(per_rises) >= 0.3
 
     save("audio_flinger.txt", sh("dumpsys media.audio_flinger"))
     audio = sh("dumpsys audio")
