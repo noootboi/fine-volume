@@ -1,0 +1,4 @@
+*.apk
+test-results/
+build-log.txt
+permissions.txt

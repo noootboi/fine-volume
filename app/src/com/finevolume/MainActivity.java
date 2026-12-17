@@ -1,0 +1,355 @@
+package com.finevolume;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.CompoundButton;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import java.util.Locale;
+
+/** The settings screen: turn it on, choose the number of steps, and set up the buttons. */
+public class MainActivity extends Activity implements VolumeEngine.Listener {
+    private VolumeEngine engine;
+    private final TestTone tone = new TestTone();
+
+    private Switch onSwitch;
+    private TextView stepsText;
+    private SeekBar stepsBar;
+    private TextView volumeText;
+    private SeekBar volumeBar;
+    private Button toneButton;
+    private TextView buttonsStatus;
+    private Button buttonsSetup;
+    private TextView restrictedHelp;
+    private Button appInfo;
+    private Switch panelSwitch;
+    private RadioButton modeGlobal;
+    private RadioButton modePerApp;
+    private TextView effectText;
+    private Button notifyButton;
+    private boolean updating;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        engine = VolumeEngine.get(this);
+        setContentView(buildLayout());
+        if (Prefs.enabled(this)) VolumeService.start(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        engine.addListener(this);
+        if (Prefs.enabled(this) && !VolumeService.isRunning()) VolumeService.start(this);
+        refresh();
+    }
+
+    @Override
+    protected void onPause() {
+        engine.removeListener(this);
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        tone.stop();
+        if (toneButton != null) toneButton.setText("Play test tone");
+        super.onStop();
+    }
+
+    @Override
+    public void onVolumeChanged() {
+        refresh();
+    }
+
+    // ---- Layout ---------------------------------------------------------------------------
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView text(LinearLayout parent, String s, float size, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(size);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(bold ? 20 : 6);
+        parent.addView(t, lp);
+        return t;
+    }
+
+    private Button button(LinearLayout parent, String s, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(4);
+        parent.addView(b, lp);
+        return b;
+    }
+
+    private View buildLayout() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFitsSystemWindows(true);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(16), dp(20), dp(32));
+        scroll.addView(col);
+
+        text(col, "Fine Volume", 26, true);
+        text(col, "More media volume steps, without root. Your phone's own steps stay, and "
+                + "Fine Volume adds quieter steps between them.", 15, false);
+
+        onSwitch = new Switch(this);
+        onSwitch.setText("Fine volume on");
+        onSwitch.setTextSize(17);
+        LinearLayout.LayoutParams swp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        swp.topMargin = dp(16);
+        col.addView(onSwitch, swp);
+        onSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean on) {
+                if (updating) return;
+                Prefs.setEnabled(MainActivity.this, on);
+                if (on) VolumeService.start(MainActivity.this);
+                else VolumeService.stop(MainActivity.this);
+                b.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        refresh();
+                    }
+                }, 300);
+            }
+        });
+
+        // Steps
+        text(col, "Number of steps", 18, true);
+        stepsText = text(col, "", 15, false);
+        stepsBar = new SeekBar(this);
+        stepsBar.setMax(Prefs.MAX_SPLIT - Prefs.MIN_SPLIT);
+        col.addView(stepsBar);
+        stepsBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar s, int p, boolean user) {
+                if (user && !updating) engine.changeSplit(p + Prefs.MIN_SPLIT);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) {
+            }
+        });
+
+        // Volume now
+        text(col, "Media volume", 18, true);
+        volumeText = text(col, "", 15, false);
+        volumeBar = new SeekBar(this);
+        col.addView(volumeBar);
+        volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar s, int p, boolean user) {
+                if (user && !updating) engine.setLevel(p);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) {
+            }
+        });
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        col.addView(row);
+        button(row, "\u2212", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                engine.step(-1);
+            }
+        });
+        button(row, "+", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                engine.step(1);
+            }
+        });
+        toneButton = button(row, "Play test tone", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (tone.isPlaying()) {
+                    engine.removeSession(tone.sessionId());
+                    tone.stop();
+                    toneButton.setText("Play test tone");
+                } else {
+                    tone.start();
+                    // In "only apps that ask" mode the tone asks too, so it can be heard working
+                    engine.addSession(tone.sessionId());
+                    toneButton.setText("Stop test tone");
+                }
+            }
+        });
+
+        // Volume buttons
+        text(col, "Volume buttons", 18, true);
+        buttonsStatus = text(col, "", 15, false);
+        buttonsSetup = button(col, "Turn on in Accessibility settings", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            }
+        });
+        restrictedHelp = text(col, "If Android says the setting is restricted, open App info, "
+                + "tap the \u22EE menu at the top right, choose \"Allow restricted settings\", "
+                + "and then turn on \"Fine Volume buttons\" in Accessibility.", 14, false);
+        appInfo = button(col, "Open App info", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", getPackageName(), null));
+                startActivity(i);
+            }
+        });
+        panelSwitch = new Switch(this);
+        panelSwitch.setText("Show the volume panel when a button is pressed");
+        col.addView(panelSwitch, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        panelSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean on) {
+                if (!updating) Prefs.setPanel(MainActivity.this, on);
+            }
+        });
+
+        // Which apps
+        text(col, "Which apps it works for", 18, true);
+        RadioGroup group = new RadioGroup(this);
+        modeGlobal = new RadioButton(this);
+        modeGlobal.setId(View.generateViewId());
+        modeGlobal.setText("All apps (try this first)");
+        modePerApp = new RadioButton(this);
+        modePerApp.setId(View.generateViewId());
+        modePerApp.setText("Only music apps that ask for sound effects (use if \"All apps\" makes no difference)");
+        group.addView(modeGlobal);
+        group.addView(modePerApp);
+        col.addView(group);
+        group.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup g, int id) {
+                if (updating) return;
+                int mode = id == modePerApp.getId() ? Prefs.MODE_PER_APP : Prefs.MODE_GLOBAL;
+                if (mode == Prefs.mode(MainActivity.this)) return;
+                Prefs.setMode(MainActivity.this, mode);
+                if (VolumeService.isRunning()) {
+                    engine.start();
+                    if (tone.isPlaying()) engine.addSession(tone.sessionId());
+                }
+                refresh();
+            }
+        });
+        effectText = text(col, "", 14, false);
+
+        notifyButton = button(col, "Allow the status notification", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
+                }
+            }
+        });
+
+        text(col, "How it works", 18, true);
+        text(col, "Android can't change the number of volume steps without root. Fine Volume "
+                + "sets your phone's own step just above the level you choose, then lowers the "
+                + "sound by the difference. At your phone's own steps it switches its sound "
+                + "effect off, so nothing extra runs. It never goes louder than your phone's "
+                + "maximum. It has no internet access.", 14, false);
+        return scroll;
+    }
+
+    // ---- State ----------------------------------------------------------------------------
+
+    private boolean buttonsOn() {
+        String list = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (TextUtils.isEmpty(list)) return false;
+        ComponentName me = new ComponentName(this, KeyService.class);
+        for (String s : list.split(":")) {
+            ComponentName c = ComponentName.unflattenFromString(s);
+            if (me.equals(c)) return true;
+        }
+        return false;
+    }
+
+    private void refresh() {
+        if (onSwitch == null) return;
+        updating = true;
+        boolean on = Prefs.enabled(this);
+        onSwitch.setChecked(on);
+
+        int split = engine.split();
+        int stock = engine.stockMax();
+        stepsBar.setProgress(split - Prefs.MIN_SPLIT);
+        stepsText.setText(String.format(Locale.getDefault(),
+                "%d steps: your phone's %d steps, each split into %d.", stock * split, stock, split));
+
+        int lvl = engine.level();
+        volumeBar.setMax(engine.total());
+        volumeBar.setProgress(lvl);
+        String detail = engine.isActive()
+                ? String.format(Locale.getDefault(), " (phone step %d of %d, %.1f dB quieter)",
+                        engine.stockIndex(), stock, -engine.attenuation())
+                : " (Fine Volume is off, so only your phone's own steps)";
+        volumeText.setText(String.format(Locale.getDefault(), "%d of %d", lvl, engine.total()) + detail);
+
+        boolean keys = buttonsOn();
+        buttonsStatus.setText(keys
+                ? "On. The volume buttons move one fine step per press. During calls and while "
+                        + "the phone rings they work as usual."
+                : "Off. The volume buttons still use your phone's own steps. Turn on \"Fine Volume "
+                        + "buttons\" in Accessibility to use the fine steps.");
+        buttonsSetup.setVisibility(keys ? View.GONE : View.VISIBLE);
+        restrictedHelp.setVisibility(keys ? View.GONE : View.VISIBLE);
+        appInfo.setVisibility(keys ? View.GONE : View.VISIBLE);
+        panelSwitch.setChecked(Prefs.panel(this));
+
+        boolean perApp = Prefs.mode(this) == Prefs.MODE_PER_APP;
+        modeGlobal.setChecked(!perApp);
+        modePerApp.setChecked(perApp);
+        effectText.setText("Sound effect: " + engine.effectStatus());
+
+        boolean needNotify = Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED;
+        notifyButton.setVisibility(needNotify ? View.VISIBLE : View.GONE);
+        updating = false;
+    }
+}

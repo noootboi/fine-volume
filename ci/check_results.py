@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Fails the build unless the emulator test passed its main checks."""
+import json
+import sys
+
+REQUIRED = [
+    "finished", "no_internet_permission", "service_foreground", "buttons_move_fine_level",
+    "steps_set", "in_between_levels_used", "each_step_louder", "panel_shown", "no_crash",
+]
+r = json.load(open(sys.argv[1]))
+checks = r.get("checks", {})
+for k, v in sorted(checks.items()):
+    print(("PASS " if v else "FAIL ") + k + ("" if k in REQUIRED else " (information only)"))
+for n in r.get("notes", []):
+    print("note:", n)
+missing = [k for k in REQUIRED if not checks.get(k)]
+if missing:
+    print("Failed:", ", ".join(missing))
+    sys.exit(1)

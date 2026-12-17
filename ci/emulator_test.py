@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Runs Fine Volume on an emulator and checks each fine step with a loudness meter.
+
+Usage: emulator_test.py OUT_DIR fine-volume.apk meter.apk
+
+The meter app plays a steady tone in the foreground (like a music app) and logs the
+loudness of the phone's whole sound output. Fine Volume stays in the background, as it
+would on the phone, with its volume buttons turned on. The test presses the volume buttons
+and records, for each press, the fine level, the phone's own step, the extra cut and the
+measured loudness.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+OUT = sys.argv[1]
+APK = sys.argv[2]
+METER = sys.argv[3]
+PKG = "com.finevolume"
+METER_PKG = "com.finevolume.meter"
+os.makedirs(OUT, exist_ok=True)
+results = {"checks": {}, "notes": []}
+log_lines = []
+
+
+def adb(*args, check=False, timeout=120):
+    p = subprocess.run(["adb"] + list(args), capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise RuntimeError("adb %s failed: %s %s" % (args, p.stdout, p.stderr))
+    return p.stdout
+
+
+def sh(cmd, timeout=120):
+    return adb("shell", cmd, timeout=timeout)
+
+
+def save(name, text):
+    with open(os.path.join(OUT, name), "w") as f:
+        f.write(text)
+
+
+def screenshot(name):
+    with open(os.path.join(OUT, name), "wb") as f:
+        subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=f, timeout=60)
+
+
+def note(s):
+    print(s, flush=True)
+    results["notes"].append(s)
+
+
+def logcat_since(mark):
+    out = adb("logcat", "-d", "-v", "time", "-s", "FineVolume:I", "FVMeter:I", "AndroidRuntime:E")
+    lines = out.splitlines()
+    return lines[mark:] if mark <= len(lines) else lines
+
+
+def logcat_len():
+    return len(adb("logcat", "-d", "-v", "time", "-s", "FineVolume:I", "FVMeter:I", "AndroidRuntime:E").splitlines())
+
+
+LEVEL_RE = re.compile(r"level=(\d+)/(\d+) step=(\d+) cut=(-?[\d.]+)dB phoneStep=(\d+) split=(\d+) max=(\d+)")
+RMS_RE = re.compile(r"rms=(-?\d+) peak=(-?\d+) status=(-?\d+)")
+
+
+def last_level():
+    lines = logcat_since(0)
+    for line in reversed(lines):
+        m = LEVEL_RE.search(line)
+        if m:
+            return tuple(float(x) if i == 3 else int(x) for i, x in enumerate(m.groups()))
+    return None
+
+
+def meter_rms(seconds=1.4):
+    """Average loudness over the last readings, in dB (mB / 100)."""
+    mark = logcat_len()
+    time.sleep(seconds)
+    vals = []
+    for line in logcat_since(mark):
+        m = RMS_RE.search(line)
+        if m and int(m.group(3)) == 0:
+            vals.append(int(m.group(1)) / 100.0)
+    if not vals:
+        return None
+    vals = vals[1:] or vals  # the first reading can still be settling
+    return sum(vals) / len(vals)
+
+
+def key(code, times=1):
+    for start in range(0, times, 20):
+        n = min(20, times - start)
+        sh("input keyevent " + " ".join([code] * n))
+
+
+def phone_music_index():
+    out = sh("dumpsys audio")
+    m = re.search(r"- STREAM_MUSIC:.*?streamVolume:(\d+)", out, re.S)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def main():
+    adb("wait-for-device")
+    sh("settings put global package_verifier_enable 0")
+    note("Android " + sh("getprop ro.build.version.release").strip()
+         + " (API " + sh("getprop ro.build.version.sdk").strip() + ")")
+    adb("install", "-r", "-g", APK, check=True)
+    adb("install", "-r", "-g", METER, check=True)
+    sh("pm grant %s android.permission.RECORD_AUDIO" % METER_PKG)
+    sh("pm grant %s android.permission.POST_NOTIFICATIONS" % PKG)
+    perms = sh("dumpsys package %s | grep -i permission" % PKG)
+    save("permissions.txt", perms)
+    results["checks"]["no_internet_permission"] = "android.permission.INTERNET" not in perms
+
+    # Android 17's background audio rules, strictest setting
+    hard = sh("cmd audio set-enable-hardening enable 2>&1")
+    note("audio hardening: " + (hard.strip() or "enabled"))
+
+    adb("logcat", "-c")
+    sh("am start -W -n %s/.MainActivity" % PKG)
+    time.sleep(5)
+    screenshot("1-app.png")
+    services = sh("dumpsys activity services %s" % PKG)
+    save("services.txt", services)
+    results["checks"]["service_foreground"] = "isForeground=true" in services
+
+    # Volume buttons on (the setting a person turns on in Accessibility)
+    sh("settings put secure enabled_accessibility_services %s/%s.KeyService" % (PKG, PKG))
+    sh("settings put secure accessibility_enabled 1")
+    time.sleep(4)
+
+    # The meter plays its tone in the foreground; Fine Volume is now in the background
+    sh("am start -W -n %s/.MeterActivity" % METER_PKG)
+    time.sleep(4)
+    if meter_rms(1.0) is None:
+        note("meter gave no readings")
+
+    # All the way down
+    st = last_level()
+    total = st[1] if st else 120
+    key("KEYCODE_VOLUME_DOWN", total + 4)
+    time.sleep(2)
+    lvl = last_level()
+    note("after pressing down: %s" % (lvl,))
+    results["checks"]["buttons_move_fine_level"] = bool(lvl and lvl[0] == 0)
+
+    def walk(label, count):
+        rows = []
+        for i in range(count):
+            key("KEYCODE_VOLUME_UP")
+            time.sleep(0.6)
+            lv = last_level()
+            rms = meter_rms()
+            truth = phone_music_index()
+            row = {"level": lv[0], "total": lv[1], "step": lv[2], "cut_db": lv[3],
+                   "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms}
+            rows.append(row)
+            print(label, row, flush=True)
+        return rows
+
+    first = walk("low", 1)
+    split = last_level()[5]
+    stock_max = last_level()[6]
+    note("stock max %s, split %s, total %s" % (stock_max, split, first[0]["total"]))
+    rows = first + walk("low", 3 * split + 1)
+
+    # Further up the range too
+    if True:
+        target = (stock_max // 2) * split
+        cur = rows[-1]["level"]
+        key("KEYCODE_VOLUME_UP", target - cur - 1)
+        time.sleep(1.5)
+        rows += walk("mid", 2 * split + 1)
+
+    # The panel, shown right after a press
+    key("KEYCODE_VOLUME_UP")
+    time.sleep(0.4)
+    screenshot("2-panel.png")
+    windows = sh("dumpsys window windows")
+    results["checks"]["panel_shown"] = "Fine Volume panel" in windows
+    time.sleep(3.5)
+    results["checks"]["panel_hides"] = "Fine Volume panel" not in sh("dumpsys window windows")
+
+    results["rows"] = rows
+    measured = [r for r in rows if r["rms_db"] is not None]
+    results["checks"]["meter_works"] = len(measured) >= len(rows) - 1
+    rises = []
+    for a, b in zip(measured, measured[1:]):
+        if b["level"] == a["level"] + 1:
+            rises.append(b["rms_db"] - a["rms_db"])
+    results["rises_db"] = rises
+    results["checks"]["each_step_louder"] = bool(rises) and min(rises) > 0.05
+    results["checks"]["steps_set"] = all(
+        r["step"] == r["phone_step_logged"] for r in rows)
+    in_between = [r for r in rows if r["cut_db"] < -0.05]
+    results["checks"]["in_between_levels_used"] = len(in_between) > 0
+
+    # Someone else changes the volume (the stock panel, a headset)
+    mark = logcat_len()
+    sh("cmd media_session volume --stream 3 --set 3")
+    time.sleep(2)
+    followed = any("outside change to step 3" in l for l in logcat_since(mark))
+    results["checks"]["follows_outside_change"] = followed
+
+    # Per-app mode: switch it in the app, then the meter asks for effects on its session
+    sh("am start -W -n %s/.MainActivity" % PKG)
+    time.sleep(3)
+    sh("uiautomator dump /sdcard/ui.xml")
+    ui = sh("cat /sdcard/ui.xml")
+    save("ui-main.xml", ui)
+    tapped = False
+    for _ in range(4):
+        m = re.search(r'text="Only music apps[^"]*"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui)
+        if m:
+            x = (int(m.group(1)) + int(m.group(3))) // 2
+            y = (int(m.group(2)) + int(m.group(4))) // 2
+            sh("input tap %d %d" % (x, y))
+            tapped = True
+            break
+        sh("input swipe 500 1600 500 600 300")
+        time.sleep(1)
+        sh("uiautomator dump /sdcard/ui.xml")
+        ui = sh("cat /sdcard/ui.xml")
+    time.sleep(2)
+    screenshot("3-app-per-app-mode.png")
+    note("per-app option tapped: %s" % tapped)
+    per_rows = []
+    if tapped:
+        sh("am start -W -n %s/.MeterActivity" % METER_PKG)
+        time.sleep(4)
+        cur = last_level()
+        if cur and split:
+            # Go to a stock step boundary, then walk one stock step of fine levels
+            key("KEYCODE_VOLUME_DOWN", cur[0] % split)
+            time.sleep(1)
+            per_rows = walk("per-app", split + 1)
+    results["per_app_rows"] = per_rows
+    pr = [r for r in per_rows if r["rms_db"] is not None]
+    per_rises = [b["rms_db"] - a["rms_db"] for a, b in zip(pr, pr[1:]) if b["level"] == a["level"] + 1]
+    results["per_app_rises_db"] = per_rises
+    results["checks"]["per_app_each_step_louder"] = bool(per_rises) and min(per_rises) > 0.05
+
+    save("audio_flinger.txt", sh("dumpsys media.audio_flinger"))
+    audio = sh("dumpsys audio")
+    save("dumpsys-audio.txt", audio)
+    save("hardening.txt", "\n".join(l for l in audio.splitlines() if "ardening" in l))
+    crash = adb("logcat", "-d", "-b", "crash")
+    save("crash-log.txt", crash)
+    results["checks"]["no_crash"] = PKG not in crash
+    save("logcat.txt", adb("logcat", "-d", "-v", "time"))
+    sh("am start -W -n %s/.MainActivity" % PKG)
+    time.sleep(2)
+    screenshot("4-app-end.png")
+
+
+try:
+    main()
+except Exception as e:  # keep whatever was gathered
+    note("test stopped: %r" % (e,))
+    results["checks"]["finished"] = False
+else:
+    results["checks"]["finished"] = True
+save("results.json", json.dumps(results, indent=2))
+print(json.dumps(results["checks"], indent=2))

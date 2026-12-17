@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Test-only app for the emulator: plays a steady tone like a music app would, and measures
+     how loud the phone's mixed output is, so the test can check each fine step -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.finevolume.meter">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <application android:label="Fine Volume meter">
+        <activity android:name=".MeterActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

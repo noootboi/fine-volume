@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Fine Volume</string>
+    <string name="a11y_label">Fine Volume buttons</string>
+    <string name="a11y_desc">Lets the volume buttons move media volume in the smaller steps you set in Fine Volume, and shows its volume panel. It only reads the volume up and volume down buttons. It doesn\'t read the screen or anything you type.</string>
+</resources>
