@@ -97,10 +97,14 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      - name: List Android 17 emulator images
+        run: |
+          "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --list 2>/dev/null | grep -E "system-images;android-3[67]|platforms;android-3[67]" | sort -u | head -40 || true
+
       - name: Test on an Android 17 emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 37
+          api-level: 37.0
           arch: x86_64
           target: google_apis
           profile: pixel_6
