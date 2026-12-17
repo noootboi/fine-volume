@@ -90,17 +90,37 @@ def meter_rms(seconds=1.4):
     return sum(vals) / len(vals)
 
 
-KEY_MODE = {"mode": "input"}
-EMU_KEYS = {"KEYCODE_VOLUME_UP": "KEY_VOLUMEUP", "KEYCODE_VOLUME_DOWN": "KEY_VOLUMEDOWN"}
+KEY_MODE = {"mode": "uinput"}
+KEY_CODES = {"KEYCODE_VOLUME_UP": 115, "KEYCODE_VOLUME_DOWN": 114}
+UINPUT = {"proc": None}
+
+
+def uinput_start():
+    """A virtual button device. Its presses go through the same path as the phone's own
+    volume buttons (kernel, input reader, accessibility filter), unlike 'input keyevent'."""
+    p = subprocess.Popen(["adb", "shell", "uinput", "-"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    UINPUT["proc"] = p
+    uinput_send({"id": 1, "command": "register", "name": "Fine Volume test buttons",
+                 "vid": 6353, "pid": 41216, "bus": "usb",
+                 "configuration": [{"type": "UI_SET_EVBIT", "data": [1]},
+                                   {"type": "UI_SET_KEYBIT", "data": [114, 115]}]})
+    time.sleep(3)
+
+
+def uinput_send(obj):
+    UINPUT["proc"].stdin.write(json.dumps(obj) + "\n")
+    UINPUT["proc"].stdin.flush()
 
 
 def key(code, times=1):
-    if KEY_MODE["mode"] == "emu":
-        # A press on the emulator's own hardware buttons, which comes in like a real one
+    if KEY_MODE["mode"] == "uinput":
+        c = KEY_CODES[code]
         for _ in range(times):
-            adb("emu", "event", "send", "EV_KEY:%s:1" % EMU_KEYS[code], "EV_SYN:0:0")
-            adb("emu", "event", "send", "EV_KEY:%s:0" % EMU_KEYS[code], "EV_SYN:0:0")
-            time.sleep(0.08)
+            uinput_send({"id": 1, "command": "inject", "events": [1, c, 1, 0, 0, 0]})
+            time.sleep(0.05)
+            uinput_send({"id": 1, "command": "inject", "events": [1, c, 0, 0, 0, 0]})
+            time.sleep(0.12)
         return
     for start in range(0, times, 20):
         n = min(20, times - start)
@@ -166,18 +186,18 @@ def main():
     if meter_rms(1.0) is None:
         note("meter gave no readings")
 
-    # Do test key presses reach the volume buttons service? Try typed key events first,
-    # then the emulator's own hardware buttons.
+    # Do test key presses reach the volume buttons service?
+    uinput_start()
+    save("input-devices.txt", sh("getevent -lp 2>&1"))
     before = last_level()
     key("KEYCODE_VOLUME_DOWN")
     time.sleep(1.5)
-    after = last_level()
-    if not after or after == before:
-        KEY_MODE["mode"] = "emu"
-        key("KEYCODE_VOLUME_DOWN")
-        time.sleep(1.5)
-    note("key presses sent by: " + KEY_MODE["mode"])
-    note("key log: " + " | ".join(l for l in sh("logcat -d -s FineVolume:I").splitlines() if "key passed" in l)[-400:])
+    keylog = [l for l in sh("logcat -d -s FineVolume:I").splitlines() if " key " in l]
+    note("virtual button device: key reached the app: %s, level %s -> %s" % (bool(keylog), before, last_level()))
+    results["checks"]["keys_reach_app"] = bool(keylog)
+    if not keylog:
+        KEY_MODE["mode"] = "input"
+        note("falling back to typed key events (these skip the accessibility filter)")
 
     # All the way down
     st = last_level()
@@ -199,6 +219,9 @@ def main():
             row = {"level": lv[0], "total": lv[1], "step": lv[2], "cut_db": lv[3],
                    "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms}
             rows.append(row)
+            if row["cut_db"] < -0.5 and not os.path.exists(os.path.join(OUT, "audio_flinger_mid.txt")):
+                # The effect chain while a cut is on: is the meter after the cut?
+                save("audio_flinger_mid.txt", sh("dumpsys media.audio_flinger"))
             print(label, row, flush=True)
         return rows
 

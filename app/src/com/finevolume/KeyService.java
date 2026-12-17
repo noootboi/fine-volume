@@ -70,6 +70,9 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
             return false;
         }
+        // Only the volume buttons are logged, never other keys
+        Log.i(VolumeEngine.TAG, " key " + (code == KeyEvent.KEYCODE_VOLUME_UP ? "volume up" : "volume down")
+                + (event.getAction() == KeyEvent.ACTION_DOWN ? " pressed" : " released"));
         boolean up = code == KeyEvent.KEYCODE_VOLUME_UP;
         if (event.getAction() == KeyEvent.ACTION_UP) {
             // Only swallow the release of a press this service took
