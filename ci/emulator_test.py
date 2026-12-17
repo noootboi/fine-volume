@@ -246,6 +246,10 @@ def main():
             print(label, row, flush=True)
         return rows
 
+    def media_key_lines():
+        out = adb("logcat", "-d", "-v", "time", "-s", "MediaSessionService:D")
+        return [l for l in out.splitlines() if "dispatchVolumeKeyEvent" in l and "ACTION_DOWN" in l]
+    media_mark = len(media_key_lines())
     first = walk("low", 1)
     split = last_level()[5]
     stock_max = last_level()[6]
@@ -270,6 +274,10 @@ def main():
     results["checks"]["panel_hides"] = "Fine Volume panel" not in sh("dumpsys window windows")
 
     results["rows"] = rows
+    # Every press during the walk went to Fine Volume, none on to the phone's own volume
+    leaked = media_key_lines()[media_mark:]
+    note("presses passed on to the phone during the walk: %d" % len(leaked))
+    results["checks"]["no_press_leaks"] = len(leaked) == 0
     measured = [r for r in rows if r["rms_db"] is not None]
     results["checks"]["meter_works"] = len(measured) >= len(rows) - 1
     hal_rows = [r for r in rows if r.get("hal_db") is not None]

@@ -6,7 +6,7 @@ import sys
 REQUIRED = [
     "finished", "no_internet_permission", "service_foreground", "buttons_move_fine_level",
     "steps_set", "in_between_levels_used", "speaker_meter_works", "each_step_louder", "panel_shown",
-    "no_crash", "keys_reach_app",
+    "no_crash", "keys_reach_app", "no_press_leaks",
 ]
 r = json.load(open(sys.argv[1]))
 checks = r.get("checks", {})
