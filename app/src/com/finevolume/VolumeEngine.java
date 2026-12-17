@@ -294,12 +294,17 @@ final class VolumeEngine {
     /** Starts the effect for the chosen mode. Called by the background service. */
     synchronized void start() {
         active = true;
+        if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
         releaseEffects();
         if (Prefs.mode(ctx) == Prefs.MODE_GLOBAL) {
             globalEffect = createGain(0);
-            effectStatus = globalEffect == null
-                    ? "Couldn't attach to the phone's sound output. Try \"Only apps that ask\"."
-                    : "Working for all apps (" + effectName(globalEffect) + ")";
+            updateGlobalStatus();
+            // Just after an install or update the sound system may not know the app yet
+            // and refuses the effect, so try again a few times
+            if (globalEffect == null) {
+                effectStatus = "Starting... waiting for the phone's sound system";
+                retryGlobalEffect(1);
+            }
         } else {
             effectStatus = sessionEffects.isEmpty()
                     ? "Waiting for a music app to ask for it"
@@ -318,6 +323,7 @@ final class VolumeEngine {
             Prefs.setLevel(ctx, level);
         }
         active = false;
+        if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
         applyAttenuation(0f);
         releaseEffects();
         effectStatus = "Off";
@@ -348,8 +354,51 @@ final class VolumeEngine {
         }
     }
 
+    private void updateGlobalStatus() {
+        effectStatus = globalEffect == null
+                ? "Couldn't attach to the phone's sound output. Try \"Only apps that ask\"."
+                : "Working for all apps (" + effectName(globalEffect) + ")";
+    }
+
+    private void retryGlobalEffect(final int attempt) {
+        if (worker == null) return;
+        if (attempt > 12) {
+            updateGlobalStatus();
+            notifyListeners();
+            return;
+        }
+        worker.postAtTime(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (VolumeEngine.this) {
+                    if (!active || Prefs.mode(ctx) != Prefs.MODE_GLOBAL || globalEffect != null) return;
+                    globalEffect = createGain(0);
+                    if (globalEffect == null) {
+                        retryGlobalEffect(attempt + 1);
+                        return;
+                    }
+                    Log.i(TAG, "attached to the sound output on try " + (attempt + 1));
+                    updateGlobalStatus();
+                    setGain(globalEffect, attenuation);
+                }
+                notifyListeners();
+            }
+        }, RETRY_TOKEN, android.os.SystemClock.uptimeMillis() + Math.min(30000, 1000L * attempt * attempt));
+    }
+
+    private static final Object RETRY_TOKEN = new Object();
+    private long lastPressRetry;
+
     private synchronized void applyAttenuation(float db) {
         attenuation = db;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (globalEffect == null && active && db < -0.05f && Prefs.mode(ctx) == Prefs.MODE_GLOBAL
+                && now - lastPressRetry > 2000) {
+            // Starting failed earlier; a press is a good moment to try again (at most every 2 s)
+            lastPressRetry = now;
+            globalEffect = createGain(0);
+            if (globalEffect != null) updateGlobalStatus();
+        }
         if (globalEffect != null) {
             if (!globalEffect.hasControl()) {
                 // Another app took the effect over; take it back with a new one
