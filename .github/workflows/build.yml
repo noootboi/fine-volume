@@ -106,10 +106,13 @@ jobs:
           image=$(echo "$list" | sort -V | head -n 1)
           [ -n "$image" ] || { echo "No Android 17 image"; exit 1; }
           echo "Using $image"
+          export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           yes | "$sdk" --licenses >/dev/null || true
           "$sdk" --install emulator platform-tools "$image" >/dev/null
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n test -k "$image" -d pixel_6 --force
-          printf 'hw.cpu.ncore=4\nhw.ramSize=4096\n' >> ~/.android/avd/test.avd/config.ini
+          ls "$ANDROID_AVD_HOME"
+          printf 'hw.cpu.ncore=4\nhw.ramSize=4096\n' >> "$ANDROID_AVD_HOME/test.avd/config.ini"
           nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot -camera-back none -camera-front none > emulator.log 2>&1 &
           adb="$ANDROID_HOME/platform-tools/adb"
           "$adb" wait-for-device
