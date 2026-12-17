@@ -155,7 +155,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         stepsBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                if (user && !updating) engine.changeSplit(p + Prefs.MIN_SPLIT);
+                if (user && !updating) engine.changeSplitAsync(p + Prefs.MIN_SPLIT);
             }
 
             @Override
@@ -175,7 +175,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                if (user && !updating) engine.setLevel(p);
+                if (user && !updating) engine.setLevelAsync(p);
             }
 
             @Override
@@ -193,13 +193,13 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         button(row, "\u2212", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                engine.step(-1);
+                engine.stepAsync(-1);
             }
         });
         button(row, "+", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                engine.step(1);
+                engine.stepAsync(1);
             }
         });
         toneButton = button(row, "Play test tone", new View.OnClickListener() {

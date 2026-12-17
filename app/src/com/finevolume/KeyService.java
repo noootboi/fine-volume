@@ -150,7 +150,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         slider.setOnChange(new VSlider.OnChange() {
             @Override
             public void onChange(int value, boolean done) {
-                engine.setLevel(value);
+                engine.setLevelAsync(value);
                 scheduleHide();
             }
         });

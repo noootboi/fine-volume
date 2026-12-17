@@ -438,10 +438,10 @@ final class VolumeEngine {
     private final java.util.concurrent.atomic.AtomicInteger pendingSteps = new java.util.concurrent.atomic.AtomicInteger();
 
     /**
-     * Steps the level off the main thread and returns at once. Presses that arrive while a
-     * change is still going are added together and applied in one go.
+     * Runs a change on the app's own volume thread. Changes never run on the main thread,
+     * which must stay free to answer button presses at once.
      */
-    void stepAsync(int delta) {
+    void later(Runnable r) {
         synchronized (this) {
             if (worker == null) {
                 android.os.HandlerThread t = new android.os.HandlerThread("fine-volume");
@@ -449,12 +449,60 @@ final class VolumeEngine {
                 worker = new android.os.Handler(t.getLooper());
             }
         }
+        worker.post(r);
+    }
+
+    /** Steps the level; presses that arrive while a change is going are added together. */
+    void stepAsync(int delta) {
         if (pendingSteps.getAndAdd(delta) != 0) return; // a change is already queued
-        worker.post(new Runnable() {
+        later(new Runnable() {
             @Override
             public void run() {
                 int d = pendingSteps.getAndSet(0);
                 if (d != 0) step(d);
+            }
+        });
+    }
+
+    void setLevelAsync(final int newLevel) {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                setLevel(newLevel);
+            }
+        });
+    }
+
+    void changeSplitAsync(final int newSplit) {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                changeSplit(newSplit);
+            }
+        });
+    }
+
+    void syncLater() {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                syncFromSystem();
+            }
+        });
+    }
+
+    /**
+     * Something may have changed the phone's volume. Reads the phone's step now rather than
+     * trusting a notice, which can arrive late and describe an older change.
+     */
+    void checkOutsideChange() {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (VolumeEngine.this) {
+                    int idx = stockIndex();
+                    if (idx != expectedIndex) onSystemVolumeChanged(idx);
+                }
             }
         });
     }

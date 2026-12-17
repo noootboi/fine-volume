@@ -66,7 +66,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
         public void onReceive(Context context, Intent intent) {
             if (intent.getIntExtra(EXTRA_STREAM, -1) != AudioManager.STREAM_MUSIC) return;
             int value = intent.getIntExtra(EXTRA_VALUE, -1);
-            if (value >= 0) engine.onSystemVolumeChanged(value);
+            if (value >= 0) engine.checkOutsideChange();
         }
     };
 
@@ -79,7 +79,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
         @Override
         public void onChange(boolean selfChange, Uri uri) {
             if (uri != null && !uri.toString().contains("volume")) return;
-            engine.onSystemVolumeChanged(engine.stockIndex());
+            engine.checkOutsideChange();
         }
     };
 
@@ -110,7 +110,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
     private final Runnable resync = new Runnable() {
         @Override
         public void run() {
-            engine.syncFromSystem();
+            engine.syncLater();
         }
     };
 
