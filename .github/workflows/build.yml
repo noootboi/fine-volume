@@ -97,23 +97,36 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: List Android 17 emulator images
+      # Android 17's newest stable emulator image (names like android-37.0), started by hand
+      - name: Start an Android 17 emulator
         run: |
-          "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --list 2>/dev/null | grep -E "system-images;android-3[67]|platforms;android-3[67]" | sort -u | head -40 || true
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          list=$("$sdk" --list 2>/dev/null | awk '{print $1}' | grep -E '^system-images;android-37[^;]*;google_apis;x86_64$' | grep -v -E 'beta|preview|ext' | sort -u)
+          echo "Android 17 images: $list"
+          image=$(echo "$list" | sort -V | head -n 1)
+          [ -n "$image" ] || { echo "No Android 17 image"; exit 1; }
+          echo "Using $image"
+          yes | "$sdk" --licenses >/dev/null || true
+          "$sdk" --install emulator platform-tools "$image" >/dev/null
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n test -k "$image" -d pixel_6 --force
+          printf 'hw.cpu.ncore=4\nhw.ramSize=4096\n' >> ~/.android/avd/test.avd/config.ini
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot -camera-back none -camera-front none > emulator.log 2>&1 &
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" wait-for-device
+          for i in $(seq 1 180); do
+            [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+            sleep 5
+          done
+          "$adb" shell getprop sys.boot_completed
+          "$adb" shell settings put global window_animation_scale 0
+          "$adb" shell settings put global transition_animation_scale 0
+          "$adb" shell settings put global animator_duration_scale 0
+          "$adb" shell input keyevent 82
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          sleep 20
 
-      - name: Test on an Android 17 emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 37.0
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          cores: 4
-          ram-size: 4096M
-          disable-animations: true
-          emulator-boot-timeout: 900
-          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot -camera-back none -camera-front none
-          script: python3 -I ci/emulator_test.py test-results "$(ls apks/fine-volume-*.apk)" apks/meter.apk
+      - name: Test Fine Volume on the emulator
+        run: python3 -I ci/emulator_test.py test-results "$(ls apks/fine-volume-*.apk)" apks/meter.apk
 
       - name: Check the results
         run: python3 -I ci/check_results.py test-results/results.json
@@ -124,7 +137,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cp apks/build-log.txt apks/permissions.txt test-results/ 2>/dev/null || true
+          mkdir -p test-results
+          cp apks/build-log.txt apks/permissions.txt emulator.log test-results/ 2>/dev/null || true
           zip -r test-results.zip test-results || echo "no results" > test-results.zip
           gh release delete test-results --yes --cleanup-tag || true
           gh release create test-results test-results.zip \
