@@ -79,7 +79,11 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             return took;
         }
         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-        if (!shouldHandle()) return false;
+        if (!shouldHandle()) {
+            Log.i(VolumeEngine.TAG, "key passed to the phone: enabled=" + Prefs.enabled(this)
+                    + " active=" + engine.isActive() + " mode=" + am.getMode());
+            return false;
+        }
 
         engine.step(up ? 1 : -1);
         if (up) consumedUp = true;

@@ -90,7 +90,18 @@ def meter_rms(seconds=1.4):
     return sum(vals) / len(vals)
 
 
+KEY_MODE = {"mode": "input"}
+EMU_KEYS = {"KEYCODE_VOLUME_UP": "KEY_VOLUMEUP", "KEYCODE_VOLUME_DOWN": "KEY_VOLUMEDOWN"}
+
+
 def key(code, times=1):
+    if KEY_MODE["mode"] == "emu":
+        # A press on the emulator's own hardware buttons, which comes in like a real one
+        for _ in range(times):
+            adb("emu", "event", "send", "EV_KEY:%s:1" % EMU_KEYS[code], "EV_SYN:0:0")
+            adb("emu", "event", "send", "EV_KEY:%s:0" % EMU_KEYS[code], "EV_SYN:0:0")
+            time.sleep(0.08)
+        return
     for start in range(0, times, 20):
         n = min(20, times - start)
         sh("input keyevent " + " ".join([code] * n))
@@ -154,6 +165,19 @@ def main():
     time.sleep(4)
     if meter_rms(1.0) is None:
         note("meter gave no readings")
+
+    # Do test key presses reach the volume buttons service? Try typed key events first,
+    # then the emulator's own hardware buttons.
+    before = last_level()
+    key("KEYCODE_VOLUME_DOWN")
+    time.sleep(1.5)
+    after = last_level()
+    if not after or after == before:
+        KEY_MODE["mode"] = "emu"
+        key("KEYCODE_VOLUME_DOWN")
+        time.sleep(1.5)
+    note("key presses sent by: " + KEY_MODE["mode"])
+    note("key log: " + " | ".join(l for l in sh("logcat -d -s FineVolume:I").splitlines() if "key passed" in l)[-400:])
 
     # All the way down
     st = last_level()

@@ -2,3 +2,4 @@
 test-results/
 build-log.txt
 permissions.txt
+ci/__pycache__/
