@@ -52,14 +52,14 @@ final class VolumeEngine {
      *  system is slow (Android passes the press on to the phone if an answer takes too long). */
     private android.os.Handler worker;
 
-    private int level = -1;
+    private volatile int level = -1;
     /** The stock step this app last set, so its own change isn't mistaken for someone else's. */
     private int expectedIndex = -1;
-    private float attenuation = 0f;
+    private volatile float attenuation = 0f;
 
     private AudioEffect globalEffect;
     private final Map<Integer, AudioEffect> sessionEffects = new HashMap<Integer, AudioEffect>();
-    private String effectStatus = "Not started";
+    private volatile String effectStatus = "Not started";
     private volatile boolean active;
 
     private VolumeEngine(Context c) {
@@ -69,36 +69,41 @@ final class VolumeEngine {
 
     // ---- Levels -------------------------------------------------------------------------
 
-    synchronized int stockMax() {
+    int stockMax() {
         return am.getStreamMaxVolume(STREAM);
     }
 
-    synchronized int stockMin() {
+    int stockMin() {
         return am.getStreamMinVolume(STREAM);
     }
 
-    synchronized int split() {
+    int split() {
         return Prefs.split(ctx);
     }
 
-    synchronized int total() {
+    int total() {
         return stockMax() * split();
     }
 
-    synchronized int level() {
-        if (level < 0) syncFromSystem();
-        return level;
+    /** Read by the panel and screens without waiting for a volume change in progress. */
+    int level() {
+        int l = level;
+        if (l >= 0) return l;
+        synchronized (this) {
+            if (level < 0) syncFromSystem();
+            return level;
+        }
     }
 
-    synchronized int stockIndex() {
+    int stockIndex() {
         return am.getStreamVolume(STREAM);
     }
 
-    synchronized float attenuation() {
+    float attenuation() {
         return attenuation;
     }
 
-    synchronized String effectStatus() {
+    String effectStatus() {
         return effectStatus;
     }
 
@@ -107,7 +112,7 @@ final class VolumeEngine {
     }
 
     /** The stock step a fine level plays at: the nearest one at or above it. */
-    synchronized int indexFor(int lvl) {
+    int indexFor(int lvl) {
         int s = split();
         int idx = (lvl + s - 1) / s;
         int min = stockMin();
@@ -116,7 +121,7 @@ final class VolumeEngine {
     }
 
     /** Loudness wanted for a fine level, in dB relative to full volume. */
-    synchronized float targetDb(int lvl, float[] curve) {
+    float targetDb(int lvl, float[] curve) {
         int s = split();
         int lo = lvl / s;
         int rem = lvl % s;
@@ -127,7 +132,7 @@ final class VolumeEngine {
     }
 
     /** Extra cut, in dB (0 or less), that brings stock step idx down to fine level lvl. */
-    synchronized float attenuationFor(int lvl, int idx, float[] curve) {
+    float attenuationFor(int lvl, int idx, float[] curve) {
         if (lvl <= 0 && idx <= 0) return 0f;
         if (idx <= 0) return 0f;
         float a = targetDb(lvl, curve) - curve[idx];
@@ -430,8 +435,13 @@ final class VolumeEngine {
         });
     }
 
-    /** Steps the level off the main thread; returns at once. */
-    void stepAsync(final int delta) {
+    private final java.util.concurrent.atomic.AtomicInteger pendingSteps = new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * Steps the level off the main thread and returns at once. Presses that arrive while a
+     * change is still going are added together and applied in one go.
+     */
+    void stepAsync(int delta) {
         synchronized (this) {
             if (worker == null) {
                 android.os.HandlerThread t = new android.os.HandlerThread("fine-volume");
@@ -439,10 +449,12 @@ final class VolumeEngine {
                 worker = new android.os.Handler(t.getLooper());
             }
         }
+        if (pendingSteps.getAndAdd(delta) != 0) return; // a change is already queued
         worker.post(new Runnable() {
             @Override
             public void run() {
-                step(delta);
+                int d = pendingSteps.getAndSet(0);
+                if (d != 0) step(d);
             }
         });
     }
