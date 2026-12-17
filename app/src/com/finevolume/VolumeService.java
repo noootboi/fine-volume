@@ -88,9 +88,9 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
         public void onReceive(Context context, Intent intent) {
             int session = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1);
             if (AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION.equals(intent.getAction())) {
-                engine.addSession(session);
+                engine.addSessionAsync(session);
             } else {
-                engine.removeSession(session);
+                engine.removeSessionAsync(session);
             }
         }
     };
@@ -157,7 +157,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
             sRunning = true;
             register();
             engine.addListener(this);
-            engine.start();
+            engine.startAsync();
         }
         return START_STICKY;
     }
@@ -188,7 +188,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
             registered = false;
         }
         engine.removeListener(this);
-        engine.stop();
+        engine.stopAsync();
         super.onDestroy();
     }
 

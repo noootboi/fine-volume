@@ -206,8 +206,13 @@ final class VolumeEngine {
 
     /** Matches the fine level to the phone's own step, keeping any in-between level. */
     synchronized void syncFromSystem() {
+        resync(false);
+    }
+
+    /** force: re-match even if the current level looks right (used when the step moved). */
+    private synchronized void resync(boolean force) {
         int idx = stockIndex();
-        if (level >= 0 && indexFor(level) == idx) return;
+        if (!force && level >= 0 && indexFor(level) == idx) return;
         int saved = Prefs.level(ctx);
         level = (active && saved >= 0 && indexFor(saved) == idx) ? saved : idx * split();
         expectedIndex = idx;
@@ -230,8 +235,8 @@ final class VolumeEngine {
         int cur = level();
         if (indexFor(cur) != stockIndex()) {
             // The phone's step moved without this app (for example a new output device)
-            level = -1;
-            syncFromSystem();
+            // (level is never set to -1 here, so the panel can keep reading it meanwhile)
+            resync(true);
             cur = level;
         }
         setLevel(cur + delta);
@@ -478,6 +483,42 @@ final class VolumeEngine {
             @Override
             public void run() {
                 changeSplit(newSplit);
+            }
+        });
+    }
+
+    void addSessionAsync(final int session) {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                addSession(session);
+            }
+        });
+    }
+
+    void removeSessionAsync(final int session) {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                removeSession(session);
+            }
+        });
+    }
+
+    void startAsync() {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                start();
+            }
+        });
+    }
+
+    void stopAsync() {
+        later(new Runnable() {
+            @Override
+            public void run() {
+                stop();
             }
         });
     }

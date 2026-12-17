@@ -206,13 +206,13 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
             @Override
             public void onClick(View v) {
                 if (tone.isPlaying()) {
-                    engine.removeSession(tone.sessionId());
+                    engine.removeSessionAsync(tone.sessionId());
                     tone.stop();
                     toneButton.setText("Play test tone");
                 } else {
                     tone.start();
                     // In "only apps that ask" mode the tone asks too, so it can be heard working
-                    engine.addSession(tone.sessionId());
+                    engine.addSessionAsync(tone.sessionId());
                     toneButton.setText("Stop test tone");
                 }
             }
@@ -269,8 +269,8 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
                 if (mode == Prefs.mode(MainActivity.this)) return;
                 Prefs.setMode(MainActivity.this, mode);
                 if (VolumeService.isRunning()) {
-                    engine.start();
-                    if (tone.isPlaying()) engine.addSession(tone.sessionId());
+                    engine.startAsync();
+                    if (tone.isPlaying()) engine.addSessionAsync(tone.sessionId());
                 }
                 refresh();
             }
