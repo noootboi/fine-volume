@@ -7,7 +7,8 @@ on:
     branches:
       - claude/project-thread-z0j03j
   workflow_dispatch:
-  # Weekly, only to keep the signing key in the cache (GitHub drops caches unused for 7 days)
+  # Weekly, only to keep the signing key in the cache (GitHub drops caches unused for 7 days).
+  # Scheduled runs use the default branch, which is this branch.
   schedule:
     - cron: "17 3 * * 1"
 
@@ -37,9 +38,16 @@ jobs:
           key: fine-volume-signing-key-v1
 
       - name: Make the signing key if there isn't one yet
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p ~/.fine-volume-key
           if [ ! -f ~/.fine-volume-key/key.jks ]; then
+            # A new key would make updates fail to install over the existing app, so stop instead
+            if gh release list --repo "$GITHUB_REPOSITORY" --limit 100 | grep -q 'v1\.0\.'; then
+              echo "::error::The signing key is gone from the cache. Releases already exist, so a build with a new key wouldn't install over them."
+              exit 1
+            fi
             pass=$(openssl rand -hex 24)
             printf '%s' "$pass" > ~/.fine-volume-key/pass
             keytool -genkeypair -keystore ~/.fine-volume-key/key.jks -storetype PKCS12 \

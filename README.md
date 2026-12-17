@@ -73,3 +73,9 @@ YouTube, don't).
 `ci/build.sh` builds the APK with the Android SDK's own tools (aapt2, d8, apksigner), no
 Gradle. GitHub Actions builds every push, tests it on an Android 17 emulator with a loudness
 meter (`ci/emulator_test.py`, `ci/meter/`), and publishes builds that pass as releases.
+
+## Updates with Obtainium
+
+In Obtainium, tap **Add app** and paste `https://github.com/noootboi/fine-volume`. Each build
+that passes the tests is published as a new release, and Obtainium installs it over the old
+one, keeping your settings.
