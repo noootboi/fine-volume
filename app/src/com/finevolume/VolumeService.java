@@ -10,6 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.database.ContentObserver;
+import android.net.Uri;
+import android.provider.Settings;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -64,6 +67,19 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
             if (intent.getIntExtra(EXTRA_STREAM, -1) != AudioManager.STREAM_MUSIC) return;
             int value = intent.getIntExtra(EXTRA_VALUE, -1);
             if (value >= 0) engine.onSystemVolumeChanged(value);
+        }
+    };
+
+    /**
+     * Backup for the broadcast above, which newer Android versions may not send to apps:
+     * the phone saves each stream's volume in system settings, so a change there means
+     * someone may have moved it. Only fires when a setting changes, so it costs nothing idle.
+     */
+    private final ContentObserver settingsObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+        @Override
+        public void onChange(boolean selfChange, Uri uri) {
+            if (uri != null && !uri.toString().contains("volume")) return;
+            engine.onSystemVolumeChanged(engine.stockIndex());
         }
     };
 
@@ -157,6 +173,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
         registerReceiver(sessionReceiver, f, Context.RECEIVER_EXPORTED);
         AudioManager am = getSystemService(AudioManager.class);
         am.registerAudioDeviceCallback(deviceCallback, handler);
+        getContentResolver().registerContentObserver(Settings.System.CONTENT_URI, true, settingsObserver);
     }
 
     @Override
@@ -167,6 +184,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
             unregisterReceiver(volumeReceiver);
             unregisterReceiver(sessionReceiver);
             getSystemService(AudioManager.class).unregisterAudioDeviceCallback(deviceCallback);
+            getContentResolver().unregisterContentObserver(settingsObserver);
             registered = false;
         }
         engine.removeListener(this);

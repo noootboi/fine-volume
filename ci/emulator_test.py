@@ -130,9 +130,24 @@ def main():
     results["checks"]["service_foreground"] = "isForeground=true" in services
 
     # Volume buttons on (the setting a person turns on in Accessibility)
-    sh("settings put secure enabled_accessibility_services %s/%s.KeyService" % (PKG, PKG))
-    sh("settings put secure accessibility_enabled 1")
-    time.sleep(4)
+    # "Allow restricted settings" is the step a person takes in App info for a sideloaded app
+    note("restricted settings: " + sh("appops set %s ACCESS_RESTRICTED_SETTINGS allow 2>&1" % PKG).strip())
+    connected = False
+    for attempt in range(3):
+        sh("settings put secure accessibility_enabled 1")
+        sh("settings put secure enabled_accessibility_services %s/%s.KeyService" % (PKG, PKG))
+        for _ in range(10):
+            time.sleep(1)
+            if "volume buttons connected" in sh("logcat -d -s FineVolume:I"):
+                connected = True
+                break
+        if connected:
+            break
+        sh("settings put secure enabled_accessibility_services ''")
+        time.sleep(2)
+    save("accessibility.txt", sh("dumpsys accessibility"))
+    note("volume buttons service connected: %s" % connected)
+    results["checks"]["buttons_service_connected"] = connected
 
     # The meter plays its tone in the foreground; Fine Volume is now in the background
     sh("am start -W -n %s/.MeterActivity" % METER_PKG)
