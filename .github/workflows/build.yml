@@ -99,7 +99,10 @@ jobs:
 
       # Android 17's newest stable emulator image (names like android-37.0), started by hand
       - name: Start an Android 17 emulator
+        timeout-minutes: 25
         run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h "$HOME"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           list=$("$sdk" --list 2>/dev/null | awk '{print $1}' | grep -E '^system-images;android-37[^;]*;google_apis;x86_64$' | grep -v -E 'beta|preview|ext' | sort -u)
           echo "Android 17 images: $list"
@@ -112,11 +115,12 @@ jobs:
           "$sdk" --install emulator platform-tools "$image" >/dev/null
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n test -k "$image" -d pixel_6 --force
           ls "$ANDROID_AVD_HOME"
-          printf 'hw.cpu.ncore=4\nhw.ramSize=4096\n' >> "$ANDROID_AVD_HOME/test.avd/config.ini"
-          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot -camera-back none -camera-front none > emulator.log 2>&1 &
+          printf 'hw.cpu.ncore=4\nhw.ramSize=4096\ndisk.dataPartition.size=3G\n' >> "$ANDROID_AVD_HOME/test.avd/config.ini"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot -camera-back none -camera-front none -no-metrics > emulator.log 2>&1 &
+          emu=$!
           adb="$ANDROID_HOME/platform-tools/adb"
-          "$adb" wait-for-device
           for i in $(seq 1 180); do
+            kill -0 "$emu" 2>/dev/null || { echo "The emulator stopped"; tail -30 emulator.log; exit 1; }
             [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
             sleep 5
           done
