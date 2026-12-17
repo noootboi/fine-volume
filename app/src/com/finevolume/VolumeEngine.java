@@ -47,6 +47,10 @@ final class VolumeEngine {
     private final Context ctx;
     private final AudioManager am;
     private final List<Listener> listeners = new ArrayList<Listener>();
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    /** Volume changes run here, so a button press is answered at once even if the audio
+     *  system is slow (Android passes the press on to the phone if an answer takes too long). */
+    private android.os.Handler worker;
 
     private int level = -1;
     /** The stock step this app last set, so its own change isn't mistaken for someone else's. */
@@ -56,7 +60,7 @@ final class VolumeEngine {
     private AudioEffect globalEffect;
     private final Map<Integer, AudioEffect> sessionEffects = new HashMap<Integer, AudioEffect>();
     private String effectStatus = "Not started";
-    private boolean active;
+    private volatile boolean active;
 
     private VolumeEngine(Context c) {
         ctx = c;
@@ -65,36 +69,36 @@ final class VolumeEngine {
 
     // ---- Levels -------------------------------------------------------------------------
 
-    int stockMax() {
+    synchronized int stockMax() {
         return am.getStreamMaxVolume(STREAM);
     }
 
-    int stockMin() {
+    synchronized int stockMin() {
         return am.getStreamMinVolume(STREAM);
     }
 
-    int split() {
+    synchronized int split() {
         return Prefs.split(ctx);
     }
 
-    int total() {
+    synchronized int total() {
         return stockMax() * split();
     }
 
-    int level() {
+    synchronized int level() {
         if (level < 0) syncFromSystem();
         return level;
     }
 
-    int stockIndex() {
+    synchronized int stockIndex() {
         return am.getStreamVolume(STREAM);
     }
 
-    float attenuation() {
+    synchronized float attenuation() {
         return attenuation;
     }
 
-    String effectStatus() {
+    synchronized String effectStatus() {
         return effectStatus;
     }
 
@@ -103,7 +107,7 @@ final class VolumeEngine {
     }
 
     /** The stock step a fine level plays at: the nearest one at or above it. */
-    int indexFor(int lvl) {
+    synchronized int indexFor(int lvl) {
         int s = split();
         int idx = (lvl + s - 1) / s;
         int min = stockMin();
@@ -112,7 +116,7 @@ final class VolumeEngine {
     }
 
     /** Loudness wanted for a fine level, in dB relative to full volume. */
-    float targetDb(int lvl, float[] curve) {
+    synchronized float targetDb(int lvl, float[] curve) {
         int s = split();
         int lo = lvl / s;
         int rem = lvl % s;
@@ -123,7 +127,7 @@ final class VolumeEngine {
     }
 
     /** Extra cut, in dB (0 or less), that brings stock step idx down to fine level lvl. */
-    float attenuationFor(int lvl, int idx, float[] curve) {
+    synchronized float attenuationFor(int lvl, int idx, float[] curve) {
         if (lvl <= 0 && idx <= 0) return 0f;
         if (idx <= 0) return 0f;
         float a = targetDb(lvl, curve) - curve[idx];
@@ -136,7 +140,7 @@ final class VolumeEngine {
      * volume, where the headphones do the volume), the speaker's curve is used, and failing
      * that an even spread.
      */
-    float[] curve() {
+    synchronized float[] curve() {
         int max = stockMax();
         float[] c = readCurve(outputType(), max);
         if (c == null) c = readCurve(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, max);
@@ -148,7 +152,7 @@ final class VolumeEngine {
         return c;
     }
 
-    private float[] readCurve(int deviceType, int max) {
+    private synchronized float[] readCurve(int deviceType, int max) {
         if (max < 1) return null;
         float[] c = new float[max + 1];
         try {
@@ -164,7 +168,7 @@ final class VolumeEngine {
         return c;
     }
 
-    private int outputType() {
+    private synchronized int outputType() {
         int best = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
         int bestRank = 0;
         AudioDeviceInfo[] devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
@@ -196,7 +200,7 @@ final class VolumeEngine {
     // ---- Changes ------------------------------------------------------------------------
 
     /** Matches the fine level to the phone's own step, keeping any in-between level. */
-    void syncFromSystem() {
+    synchronized void syncFromSystem() {
         int idx = stockIndex();
         if (level >= 0 && indexFor(level) == idx) return;
         int saved = Prefs.level(ctx);
@@ -207,7 +211,7 @@ final class VolumeEngine {
     }
 
     /** Someone else (the stock volume panel, a headset button, a Bluetooth device) changed it. */
-    void onSystemVolumeChanged(int newIndex) {
+    synchronized void onSystemVolumeChanged(int newIndex) {
         if (newIndex == expectedIndex) return;
         Log.i(TAG, "outside change to step " + newIndex);
         expectedIndex = newIndex;
@@ -217,7 +221,7 @@ final class VolumeEngine {
         notifyListeners();
     }
 
-    void step(int delta) {
+    synchronized void step(int delta) {
         int cur = level();
         if (indexFor(cur) != stockIndex()) {
             // The phone's step moved without this app (for example a new output device)
@@ -228,7 +232,7 @@ final class VolumeEngine {
         setLevel(cur + delta);
     }
 
-    void setLevel(int newLevel) {
+    synchronized void setLevel(int newLevel) {
         int total = total();
         if (newLevel < 0) newLevel = 0;
         if (newLevel > total) newLevel = total;
@@ -257,7 +261,7 @@ final class VolumeEngine {
     }
 
     /** Re-reads the split after it changes, keeping about the same loudness. */
-    void changeSplit(int newSplit) {
+    synchronized void changeSplit(int newSplit) {
         int oldSplit = split();
         int cur = level();
         Prefs.setSplit(ctx, newSplit);
@@ -265,7 +269,7 @@ final class VolumeEngine {
         setLevel(scaled);
     }
 
-    private void setStockIndex(int idx) {
+    private synchronized void setStockIndex(int idx) {
         if (am.getStreamVolume(STREAM) == idx) return;
         try {
             am.setStreamVolume(STREAM, idx, 0);
@@ -278,7 +282,7 @@ final class VolumeEngine {
     // ---- The effect ---------------------------------------------------------------------
 
     /** Starts the effect for the chosen mode. Called by the background service. */
-    void start() {
+    synchronized void start() {
         active = true;
         releaseEffects();
         if (Prefs.mode(ctx) == Prefs.MODE_GLOBAL) {
@@ -297,7 +301,7 @@ final class VolumeEngine {
     }
 
     /** Stops the effect and goes back to the nearest stock step at or above the level. */
-    void stop() {
+    synchronized void stop() {
         if (level >= 0) {
             int idx = indexFor(level);
             level = idx * split();
@@ -311,7 +315,7 @@ final class VolumeEngine {
     }
 
     /** A music app opened a sound session and asked for effects on it. */
-    void addSession(int session) {
+    synchronized void addSession(int session) {
         if (session <= 0 || sessionEffects.containsKey(session)) return;
         if (!active || Prefs.mode(ctx) != Prefs.MODE_PER_APP) return;
         AudioEffect e = createGain(session);
@@ -323,7 +327,7 @@ final class VolumeEngine {
         notifyListeners();
     }
 
-    void removeSession(int session) {
+    synchronized void removeSession(int session) {
         AudioEffect e = sessionEffects.remove(session);
         if (e != null) e.release();
         if (active && Prefs.mode(ctx) == Prefs.MODE_PER_APP) {
@@ -334,7 +338,7 @@ final class VolumeEngine {
         }
     }
 
-    private void applyAttenuation(float db) {
+    private synchronized void applyAttenuation(float db) {
         attenuation = db;
         if (globalEffect != null) {
             if (!globalEffect.hasControl()) {
@@ -394,7 +398,7 @@ final class VolumeEngine {
         }
     }
 
-    private void releaseEffects() {
+    private synchronized void releaseEffects() {
         if (globalEffect != null) {
             try {
                 globalEffect.setEnabled(false);
@@ -418,6 +422,28 @@ final class VolumeEngine {
     }
 
     private void notifyListeners() {
-        for (Listener l : new ArrayList<Listener>(listeners)) l.onVolumeChanged();
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                for (Listener l : new ArrayList<Listener>(listeners)) l.onVolumeChanged();
+            }
+        });
+    }
+
+    /** Steps the level off the main thread; returns at once. */
+    void stepAsync(final int delta) {
+        synchronized (this) {
+            if (worker == null) {
+                android.os.HandlerThread t = new android.os.HandlerThread("fine-volume");
+                t.start();
+                worker = new android.os.Handler(t.getLooper());
+            }
+        }
+        worker.post(new Runnable() {
+            @Override
+            public void run() {
+                step(delta);
+            }
+        });
     }
 }

@@ -88,10 +88,18 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             return false;
         }
 
-        engine.step(up ? 1 : -1);
+        // Answer straight away; the volume change and the panel follow a moment later
+        engine.stepAsync(up ? 1 : -1);
         if (up) consumedUp = true;
         else consumedDown = true;
-        if (Prefs.panel(this)) showPanel();
+        if (Prefs.panel(this)) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    showPanel();
+                }
+            });
+        }
         return true;
     }
 
