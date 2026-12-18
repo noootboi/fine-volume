@@ -350,6 +350,8 @@ def main():
     def walk(label, count, down=False):
         rows = []
         prev = hal_power()
+        cur = last_level()
+        prev_level = cur[0] if cur else None
         for i in range(count):
             key("KEYCODE_VOLUME_DOWN" if down else "KEYCODE_VOLUME_UP")
             time.sleep(0.6)
@@ -362,10 +364,13 @@ def main():
             row = {"level": lv[0], "total": lv[1], "step": lv[2], "cut_db": lv[3],
                    "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms,
                    "hal_db": hal, "dir": "down" if down else "up"}
-            if around and hal is not None and prev is not None:
+            # Coming from level 0 the music is silent, so the loudest output is some other
+            # sound and there is nothing to compare a jump against
+            if around and hal is not None and prev is not None and prev_level != 0:
                 row["peak_over_db"] = round(max(around) - max(prev, hal), 2)
                 row["dip_db"] = round(min(prev, hal) - min(around), 2)
             prev = hal
+            prev_level = lv[0]
             rows.append(row)
             if row["cut_db"] < -0.5 and not os.path.exists(os.path.join(OUT, "audio_flinger_mid.txt")):
                 # The effect chain while a cut is on: is the meter after the cut?
