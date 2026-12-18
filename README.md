@@ -18,8 +18,8 @@ levels between them, like Samsung's Sound Assistant:
   the gain glides at the same moment, so the two changes cancel out and the sound moves
   smoothly by one step.
 - **Alongside other sound apps:** if another equaliser or volume app already uses the
-  phone's gain effect, Fine Volume uses the phone's equaliser instead (it can lower the sound
-  by about 15 dB) and says so on its screen.
+  phone's gain effect, Fine Volume uses another of the phone's effects instead (a plain
+  loudness gain, or failing that the equaliser) and says so on its screen.
 - **One press, one step:** a bouncing button or a slightly long press moves one step.
   Holding a button for more than half a second moves several.
 - **Quieter than the quietest step:** the lowest levels go below your phone's lowest step,

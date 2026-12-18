@@ -458,17 +458,24 @@ def main():
         b = last_level()
         press_raw("KEYCODE_VOLUME_DOWN", [(1, 0.45), (0, 0.6)])
         time.sleep(1.2)
+        c0 = last_level()
+        # A bounce as the button is let go: press, release, touch again 5 ms later
+        press_raw("KEYCODE_VOLUME_UP", [(1, 0.12), (0, 0.005), (1, 0.01), (0, 0.6)])
+        time.sleep(1.2)
         c = last_level()
+        release_bounce = (c[0] - c0[0]) if c and c0 else None
         press_raw("KEYCODE_VOLUME_UP", [(1, 1.6), (0, 0.6)])
         time.sleep(1.5)
         d = last_level()
         one = {"bounce": (a[0] - b[0]) if a and b else None,
-               "half_second_hold": (b[0] - c[0]) if b and c else None,
-               "long_hold_up": (d[0] - c[0]) if c and d else None}
+               "half_second_hold": (b[0] - c0[0]) if b and c0 else None,
+               "long_hold_up": (d[0] - c[0]) if c and d else None,
+               "release_bounce": release_bounce}
         results["one_press_moves"] = one
         note("one press moves (in levels, press = %s): %s" % (per, one))
         results["checks"]["bounce_is_one_step"] = one["bounce"] == per
-        results["checks"]["slightly_long_press_is_one_step"] = one["half_second_hold"] == per
+        results["checks"]["slightly_long_press_is_one_step"] = (b[0] - c0[0]) == per if b and c0 else False
+        results["checks"]["release_bounce_is_one_step"] = release_bounce == per
         results["checks"]["holding_repeats"] = (one["long_hold_up"] or 0) >= 3 * per
 
     # The panel, shown right after a press

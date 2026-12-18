@@ -108,10 +108,8 @@ final class VolumeEngine {
     int level() {
         int l = level;
         if (l >= 0) return l;
-        synchronized (this) {
-            if (level < 0) syncFromSystem();
-            return level;
-        }
+        // Not known yet (starting): the saved level, without waiting for the start
+        return Math.max(0, Prefs.level(ctx));
     }
 
     int stockIndex() {
@@ -650,9 +648,9 @@ final class VolumeEngine {
         } else if (globalEffect == null) {
             effectStatus = "Couldn't attach to the phone's sound output. Try \"Only apps that ask\".";
         } else if (otherAppHasGain) {
-            effectStatus = String.format(java.util.Locale.US, "Working for all apps with the "
-                    + "phone's equaliser (lowers by up to %.0f dB). Another app is using the "
-                    + "phone's gain effect; turn its effect off for Fine Volume's full range.", maxCutDb());
+            effectStatus = "Working for all apps with the " + effectName(globalEffect)
+                    + ". Another app is using the phone's gain effect; if steps aren't even, "
+                    + "turn that app's sound effects off.";
         } else {
             effectStatus = "Working for all apps (one system-wide gain, always on)";
         }
@@ -918,7 +916,9 @@ final class VolumeEngine {
     /** The equaliser's bands, all set alike, cut music by about this fraction less. */
     private static final float EQ_COMP = 1.15f;
     /** Ticks of the glide that carries a change of the phone's step (10 ms each). */
-    private static final int CROSS_TICKS = 24;
+    private static final int CROSS_TICKS = 10;
+    /** Ticks the phone takes to apply a lower step, while the gain waits for it. */
+    private static final int DOWN_LAND_TICKS = 2;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
     private static final int DUCK_TICKS = 10;
@@ -964,24 +964,51 @@ final class VolumeEngine {
 
     /** Glides the gain to db and changes the phone's step halfway through the glide. */
     private synchronized void rampAcross(int idx, float db) {
-        float from = attenuation;
-        int n = CROSS_TICKS;
-        if (!onWorker()) {
+        int oldIdx = stockIndex();
+        if (!onWorker() || oldIdx == idx) {
             setStockIndex(idx);
             applyAttenuation(db);
             return;
         }
-        double a0 = amp(from);
-        double a1 = amp(db);
-        // The phone applies its step a little after it's asked, and a step landing early
-        // going up (or late going down) would be heard as a bump; so ask a little after the
-        // middle going up and a little before it going down
-        boolean up = idx > stockIndex();
-        int mid = Math.max(1, Math.round(n * (up ? 0.65f : 0.35f)));
+        // Everything in the loudness of the sound itself, relative to the old step at full
+        // gain: the sound glides in a straight line from where it is to where it's going.
+        // Before the step changes the gain alone carries it; the step changes at the moment
+        // the sound reaches what the new step needs (going up: the old step's full
+        // loudness; going down: the new step's full loudness), and from then on the gain
+        // carries it against the new step. So the step change itself moves nothing.
+        float[] c = curve();
+        double r = amp(c[Math.min(idx, c.length - 1)] - c[Math.min(oldIdx, c.length - 1)]);
+        double from = amp(attenuation);
+        double to = amp(db) * r;
+        boolean up = idx > oldIdx;
+        int n = CROSS_TICKS;
+        boolean stepped = false;
+        int sinceStep = 0;
         for (int i = 1; i <= n; i++) {
-            if (i < n) setAllGains(dbOf(a0 + (a1 - a0) * i / n));
-            if (i == mid) setStockIndex(idx);
-            if (i < n) android.os.SystemClock.sleep(RAMP_TICK_MS);
+            double o = from + (to - from) * i / n;
+            if (!stepped && (i == n || (up ? o >= 1.0 - 1e-6 : o <= r + 1e-6))) {
+                setStockIndex(idx);
+                stepped = true;
+            }
+            double g;
+            if (!stepped) {
+                g = o;
+            } else if (up || sinceStep >= DOWN_LAND_TICKS) {
+                g = o / r;
+            } else {
+                // Going down, the phone takes a moment to apply its lower step; keep the gain
+                // where it was until then, so the sound can only dip, never jump up
+                g = o;
+            }
+            if (stepped) sinceStep++;
+            if (i < n) {
+                setAllGains(dbOf(Math.min(1.0, g)));
+                android.os.SystemClock.sleep(RAMP_TICK_MS);
+            }
+        }
+        // Going down with the step changed near the end: let the phone apply it first
+        if (!up && sinceStep <= DOWN_LAND_TICKS) {
+            android.os.SystemClock.sleep(RAMP_TICK_MS * (DOWN_LAND_TICKS - sinceStep + 1));
         }
         applyAttenuation(db);
     }
@@ -1048,6 +1075,7 @@ final class VolumeEngine {
                     globalEffect.release();
                     globalEffect = createGlobalGain();
                     updateGlobalStatus();
+                    notifyListeners();
                 } else if (!eqNoControlLogged) {
                     eqNoControlLogged = true;
                     Diag.w("another app also controls the equaliser; the cut may not apply");
@@ -1084,7 +1112,7 @@ final class VolumeEngine {
             e.setControlStatusListener(new AudioEffect.OnControlStatusChangeListener() {
                 @Override
                 public void onControlStatusChange(AudioEffect effect, boolean controlGranted) {
-                    if (controlGranted) return;
+                    if (controlGranted || !(watched instanceof DynamicsProcessing)) return;
                     // Another app took the effect: switch to one this app controls and put
                     // the cut back straight away, not at the next press
                     later(new Runnable() {
@@ -1134,6 +1162,22 @@ final class VolumeEngine {
             dpRefused = true;
         }
         otherAppHasGain = true;
+        try {
+            android.media.audiofx.LoudnessEnhancer le = new android.media.audiofx.LoudnessEnhancer(0);
+            le.setTargetGain(-600);
+            float got = le.getTargetGain();
+            if (le.hasControl() && got <= -599f) {
+                le.setTargetGain(0);
+                le.setEnabled(true);
+                maxCut = 40f;
+                Diag.i("system-wide plain gain (loudness effect) ready");
+                return le;
+            }
+            Diag.w("loudness effect can't lower the sound (" + got + "); using the equaliser");
+            le.release();
+        } catch (Throwable t) {
+            Diag.w("loudness effect unavailable on the whole output: " + t.getMessage());
+        }
         try {
             Equalizer eq = new Equalizer(PRIORITY, 0);
             if (!eq.hasControl()) Diag.w("another app also controls the equaliser");
@@ -1185,14 +1229,18 @@ final class VolumeEngine {
     }
 
     private static String effectName(AudioEffect e) {
+        if (e instanceof android.media.audiofx.LoudnessEnhancer) return "plain gain (loudness) effect";
         return e instanceof DynamicsProcessing ? "gain effect" : "equaliser effect";
     }
 
     private static void setGain(AudioEffect e, float db) {
         try {
+            if (!e.hasControl()) return;
             float g = db < -0.05f ? db : 0f;
             if (e instanceof DynamicsProcessing) {
                 ((DynamicsProcessing) e).setInputGainAllChannelsTo(g);
+            } else if (e instanceof android.media.audiofx.LoudnessEnhancer) {
+                ((android.media.audiofx.LoudnessEnhancer) e).setTargetGain(Math.round(g * 100f));
             } else if (e instanceof Equalizer) {
                 // Every band to the same level, in one call, so no half-changed shape is heard
                 Equalizer q = (Equalizer) e;

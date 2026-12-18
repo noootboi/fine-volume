@@ -75,6 +75,8 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
     @Override
     public boolean onUnbind(android.content.Intent intent) {
         if (engine != null) engine.removeListener(this);
+        stopRepeat(true);
+        stopRepeat(false);
         if (Build.VERSION.SDK_INT >= 31 && modeListener != null) {
             am.removeOnModeChangedListener((AudioManager.OnModeChangedListener) modeListener);
             modeListener = null;
@@ -99,6 +101,8 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
                 + " sincePress=" + (lastPress == 0 ? -1 : now - lastPress)
                 + "ms late=" + (android.os.SystemClock.uptimeMillis() - now) + "ms");
         if (event.getAction() == KeyEvent.ACTION_UP) {
+            if (up) lastUpReleaseAt = now;
+            else lastDownReleaseAt = now;
             // Only swallow the release of a press this service took
             boolean took = up ? consumedUp : consumedDown;
             if (up) consumedUp = false;
@@ -112,12 +116,15 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             // instead (below), so these are swallowed and never add a step
             return up ? consumedUp : consumedDown;
         }
-        if (lastPress != 0 && now - lastPress < BOUNCE_MS) {
-            // A second press this soon after the last one is the button bouncing, not a
-            // person: one step only
+        long lastRelease = up ? lastUpReleaseAt : lastDownReleaseAt;
+        if ((lastPress != 0 && now - lastPress < BOUNCE_MS)
+                || (lastRelease != 0 && now - lastRelease < RELEASE_BOUNCE_MS)) {
+            // A second press this soon after the last one, or straight after letting go, is
+            // the button bouncing, not a person: one step only (holding on still repeats)
             Diag.i("ignored a bounce of the volume button");
             if (up) consumedUp = true;
             else consumedDown = true;
+            startRepeat(up);
             return true;
         }
         if (up) lastUpPressAt = now;
@@ -149,6 +156,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             public void run() {
                 boolean held = up ? consumedUp : consumedDown;
                 if (!held || android.os.SystemClock.uptimeMillis() - started > MAX_HOLD_MS) return;
+                if (!shouldHandle()) return;
                 engine.stepAsync(up ? 1 : -1);
                 showPanelSoon();
                 handler.postDelayed(this, REPEAT_EVERY_MS);
@@ -190,6 +198,10 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
     private static final long BOUNCE_MS = 50;
     private long lastUpPressAt;
     private long lastDownPressAt;
+    private long lastUpReleaseAt;
+    private long lastDownReleaseAt;
+    /** A press this soon after letting go of the same button is a bounce. */
+    private static final long RELEASE_BOUNCE_MS = 30;
     /** The phone's audio mode (normal, call, ringing), kept up to date without asking each press. */
     private volatile int audioMode = AudioManager.MODE_NORMAL;
     private Object modeListener;

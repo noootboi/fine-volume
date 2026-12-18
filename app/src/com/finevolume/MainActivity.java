@@ -76,7 +76,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         "When your phone's own volume step has to move, the gain moves with it at the same moment, so the change is smooth.",
         "One press is one step: a bouncing button or a slightly long press no longer moves two steps. Hold a button for more than half a second to keep moving.",
         "Choose how many steps there are and how many each press moves, under Number of steps.",
-        "If another equaliser or volume app uses your phone's gain effect, Fine Volume works alongside it with the phone's equaliser and says so on this screen.",
+        "If another equaliser or volume app uses your phone's gain effect, Fine Volume works alongside it with another of the phone's effects and says so on this screen.",
         "Copy report now includes Fine Volume's recent log.",
     };
 
