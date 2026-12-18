@@ -299,7 +299,7 @@ def main():
     # The cut lands on the music app's own session (it sends no request for effects in
     # this mode), and the sound isn't lowered twice: each in-between level is as much
     # quieter than the full stock step as the app says
-    log = sh("logcat -d -s FineVolume:I FineVolume:W")
+    log = sh("logcat -d -s FineVolume:I")
     meter_sessions = re.findall(r"package:%s .*? session:(\d+)" % re.escape(METER_PKG),
                                 sh("dumpsys audio"))
     note("meter sessions: %s" % meter_sessions)
