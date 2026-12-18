@@ -234,7 +234,7 @@ final class VolumeEngine {
         int saved = Prefs.level(ctx);
         level = (active && saved >= 0 && fits(saved, idx)) ? saved : idx * split();
         expectedIndex = idx;
-        rampTo(active ? attenuationFor(level, idx, curve()) : 0f, RAMP_STEP_DB);
+        rampTo(active ? attenuationFor(level, idx, curve()) : 0f, RAMP_TICKS);
         notifyListeners();
     }
 
@@ -245,16 +245,16 @@ final class VolumeEngine {
         expectedIndex = newIndex;
         level = newIndex * split();
         Prefs.setLevel(ctx, level);
-        rampTo(0f, RAMP_STEP_DB);
+        rampTo(0f, RAMP_TICKS);
         notifyListeners();
     }
 
     synchronized void step(int delta) {
         int cur = level();
-        if (!fits(cur, stockIndex())) {
+        int idx = stockIndex();
+        if (idx != expectedIndex) {
             // The phone's step moved without this app (for example a new output device)
-            // (level is never set to -1 here, so the panel can keep reading it meanwhile)
-            resync(true);
+            onSystemVolumeChanged(idx);
             cur = level;
         }
         setLevel(cur + delta);
@@ -274,7 +274,7 @@ final class VolumeEngine {
         level = newLevel;
         expectedIndex = idx;
         if (idx == oldIdx) {
-            rampTo(atten, RAMP_STEP_DB);
+            rampTo(atten, RAMP_TICKS);
         } else {
             changeStep(idx, atten);
         }
@@ -298,19 +298,19 @@ final class VolumeEngine {
             // phone's step in one go instead of easing it in, which clicks. Fade the music
             // down for a moment so the change happens quietly, then fade back in.
             Log.i(TAG, "fading through a change of the phone's step");
-            rampTo(Math.min(attenuation, atten) - DUCK_DB, DUCK_RAMP_DB);
-            pauseForPhone(DUCK_HOLD_MS);
+            rampTo(Math.min(attenuation, atten) - DUCK_DB, DUCK_TICKS);
+            pauseForPhone(DUCK_HOLD_MS + CUT_SETTLE_MS);
             setStockIndex(idx);
             pauseForPhone(settle);
-            rampTo(atten, DUCK_RAMP_DB);
+            rampTo(atten, DUCK_TICKS);
         } else if (up) {
-            rampTo(atten, RAMP_STEP_DB);
-            pauseForPhone(settle);
+            rampTo(atten, RAMP_TICKS);
+            pauseForPhone(cutSettleMs());
             setStockIndex(idx);
         } else {
             setStockIndex(idx);
             pauseForPhone(settle);
-            rampTo(atten, RAMP_STEP_DB);
+            rampTo(atten, RAMP_TICKS);
         }
     }
 
@@ -324,13 +324,30 @@ final class VolumeEngine {
      * reaches the music app itself, the step moves half as often (each move needs a fade);
      * otherwise it stays as close as possible, so an app the cut misses is never much louder.
      */
-    private int slack() {
-        return hasTrackEffects() ? 1 : 0;
+    private synchronized int slack() {
+        if (!hasTrackEffects()) return 0;
+        // The equaliser fallback can only cut about 15 dB, too little for the extra step
+        if (globalEffect != null && !(globalEffect instanceof DynamicsProcessing)) return 0;
+        for (AudioEffect e : foundEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0;
+        for (AudioEffect e : sessionEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0;
+        return 1;
+    }
+
+    /** Moves the phone's step if it no longer suits the level (after a cut came or went). */
+    private synchronized void replan() {
+        if (!active || level < 0) return;
+        int idx = stockIndex();
+        if (idx != expectedIndex) {
+            onSystemVolumeChanged(idx);
+        } else if (!fits(level, idx)) {
+            setLevel(level);
+        }
     }
 
     /** Whether the phone's step idx can play fine level lvl with a cut of 0 dB or less. */
     boolean fits(int lvl, int idx) {
         int lo = indexFor(lvl);
+        if (lvl <= 0) return idx == lo;
         return idx >= lo && idx <= Math.min(stockMax(), lo + slack());
     }
 
@@ -396,6 +413,11 @@ final class VolumeEngine {
     synchronized void stop() {
         if (level >= 0) {
             int idx = indexFor(level);
+            if (stockIndex() > idx) {
+                expectedIndex = idx;
+                setStockIndex(idx);
+                pauseForPhone(STEP_SETTLE_MS);
+            }
             level = idx * split();
             Prefs.setLevel(ctx, level);
         }
@@ -403,7 +425,7 @@ final class VolumeEngine {
         if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
         if (scanner != null) scanner.removeCallbacksAndMessages(SCAN_TOKEN);
         unwatchPlayback();
-        rampTo(0f, RAMP_STEP_DB);
+        rampTo(0f, RAMP_TICKS);
         releaseEffects();
         effectStatus = "Off";
         notifyListeners();
@@ -426,6 +448,7 @@ final class VolumeEngine {
         AudioEffect e = sessionEffects.remove(session);
         if (e != null) e.release();
         if (active && Prefs.mode(ctx) == Prefs.MODE_PER_APP) {
+            replan();
             effectStatus = sessionEffects.isEmpty()
                     ? "Waiting for a music app to ask for it"
                     : "Working for " + sessionEffects.size() + " app sound session(s)";
@@ -545,6 +568,8 @@ final class VolumeEngine {
                 if (e == null) continue;
                 rampIn(e, attenuation);
                 foundEffects.put(id, e);
+                // This playing app now has its own cut, so the shared one is off from here
+                playingCovered = true;
                 changed = true;
                 Log.i(TAG, "found playing session " + id);
             }
@@ -557,7 +582,7 @@ final class VolumeEngine {
             if (!changed) return;
             applyAttenuation(attenuation);
             // Without a cut on the playing app, the phone's step goes back to the closest one
-            if (level >= 0 && !fits(level, stockIndex())) setLevel(level);
+            replan();
             updateGlobalStatus();
         }
         notifyListeners();
@@ -655,22 +680,28 @@ final class VolumeEngine {
 
     /** How long the phone takes to apply a new step of its own, with some room. */
     private static final long STEP_SETTLE_MS = 90;
+    /** Before raising the phone's step: time for the cut to reach the sound (two buffers). */
+    private static final long CUT_SETTLE_MS = 40;
     /** The same when the headphones do the volume themselves (Bluetooth absolute volume). */
     private static final long DEVICE_SETTLE_MS = 250;
-    /** Largest gain change in one go; bigger changes are eased in so they don't click. */
-    private static final float RAMP_STEP_DB = 0.5f;
+    /** Gain changes move the sound's level by at most this fraction per tick, 10 ms apart. */
+    private static final double RAMP_AMP_STEP = 0.06;
     private static final long RAMP_TICK_MS = 10;
-    private static final int RAMP_MAX_TICKS = 8;
+    private static final int RAMP_TICKS = 8;
     /** The fade around a change of the phone's own step. */
-    private static final float DUCK_DB = 30f;
-    private static final float DUCK_RAMP_DB = 5f;
-    private static final long DUCK_HOLD_MS = 40;
+    private static final float DUCK_DB = 18f;
+    private static final int DUCK_TICKS = 12;
+    private static final long DUCK_HOLD_MS = 30;
 
     /** True when the current output does its own volume (no usable loudness curve). */
     private volatile boolean volumeAtDevice;
 
     private long settleMs() {
         return volumeAtDevice ? DEVICE_SETTLE_MS : STEP_SETTLE_MS;
+    }
+
+    private long cutSettleMs() {
+        return volumeAtDevice ? DEVICE_SETTLE_MS : CUT_SETTLE_MS;
     }
 
     private boolean onWorker() {
@@ -681,31 +712,53 @@ final class VolumeEngine {
         if (onWorker()) android.os.SystemClock.sleep(ms);
     }
 
+    private static double amp(float db) {
+        return Math.pow(10.0, db / 20.0);
+    }
+
+    private static float dbOf(double a) {
+        return a <= 1e-4 ? -80f : (float) (20.0 * Math.log10(a));
+    }
+
+    /** Number of ticks to move the level from one gain to another smoothly. */
+    private static int ticks(float fromDb, float toDb, int maxTicks) {
+        return (int) Math.min(maxTicks, Math.ceil(Math.abs(amp(toDb) - amp(fromDb)) / RAMP_AMP_STEP));
+    }
+
     /**
-     * Moves the cut to db in steps of at most stepDb (up to 8, 10 ms apart, so each lands
-     * in its own slice of sound), then sets it exactly.
+     * Moves the cut to db in even steps of the sound's level (so no single step is a big
+     * jump at full loudness), up to maxTicks steps 10 ms apart, then sets it exactly.
      */
-    private synchronized void rampTo(float db, float stepDb) {
+    private synchronized void rampTo(float db, int maxTicks) {
         float from = attenuation;
-        float diff = db - from;
-        int n = (int) Math.min(RAMP_MAX_TICKS, Math.ceil(Math.abs(diff) / stepDb));
+        int n = ticks(from, db, maxTicks);
         if (onWorker() && n > 1) {
+            double a0 = amp(from);
+            double a1 = amp(db);
             for (int i = 1; i < n; i++) {
-                setAllGains(from + diff * i / n);
+                setAllGains(dbOf(a0 + (a1 - a0) * i / n));
                 android.os.SystemClock.sleep(RAMP_TICK_MS);
             }
         }
         applyAttenuation(db);
     }
 
-    /** Eases a newly attached effect in from 0 dB, so attaching it doesn't click. */
+    /**
+     * Eases a newly attached effect in. While the shared effect is still cutting, its cut is
+     * eased out at the same time, so the sound isn't cut twice and then let go in one go.
+     */
     private void rampIn(AudioEffect e, float db) {
-        int n = (int) Math.min(RAMP_MAX_TICKS, Math.ceil(Math.abs(db) / RAMP_STEP_DB));
+        boolean cross = !playingCovered && globalEffect != null;
+        int n = ticks(0f, db, RAMP_TICKS);
+        double a = amp(db);
         for (int i = 1; i < n; i++) {
-            setGain(e, db * i / n);
+            double t = (double) i / n;
+            setGain(e, dbOf(1.0 + (a - 1.0) * t));
+            if (cross) setGain(globalEffect, dbOf(a + (1.0 - a) * t));
             android.os.SystemClock.sleep(RAMP_TICK_MS);
         }
         setGain(e, db);
+        if (cross) setGain(globalEffect, 0f);
     }
 
     /** Sets every effect's gain without the checks applyAttenuation does (used mid-ramp). */
@@ -752,7 +805,7 @@ final class VolumeEngine {
     private static AudioEffect createGain(int session) {
         try {
             DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
-                    DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION, 2,
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
                     false, 0, false, 0, false, 0, false).build();
             DynamicsProcessing dp = new DynamicsProcessing(PRIORITY, session, cfg);
             dp.setInputGainAllChannelsTo(0f);
