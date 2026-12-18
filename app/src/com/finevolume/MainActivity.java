@@ -191,10 +191,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         stepsBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                if (user && !updating) {
-                    engine.changeStepsAsync(Prefs.MIN_TOTAL + 5 * p, engine.perPress());
-                    showSteps(Prefs.MIN_TOTAL + 5 * p, engine.perPress());
-                }
+                if (user && !updating) showSteps(Prefs.gridTotal(Prefs.MIN_TOTAL + 5 * p, engine.perPress()), engine.perPress());
             }
 
             @Override
@@ -203,6 +200,9 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
 
             @Override
             public void onStopTrackingTouch(SeekBar s) {
+                // Applied once, on release, so dragging doesn't move the volume step by step
+                engine.changeStepsAsync(Prefs.MIN_TOTAL + 5 * s.getProgress(), engine.perPress());
+                refreshSoon();
             }
         });
         text(col, "Steps each button press moves", 14, false);
@@ -213,8 +213,8 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
                 if (user && !updating) {
-                    engine.changeStepsAsync(engine.total(), Prefs.MIN_PER_PRESS + p);
-                    showSteps(engine.total(), Prefs.MIN_PER_PRESS + p);
+                    int k = Prefs.MIN_PER_PRESS + p;
+                    showSteps(Prefs.gridTotal(engine.total(), k), k);
                 }
             }
 
@@ -224,6 +224,8 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
 
             @Override
             public void onStopTrackingTouch(SeekBar s) {
+                engine.changeStepsAsync(engine.total(), Prefs.MIN_PER_PRESS + s.getProgress());
+                refreshSoon();
             }
         });
 
@@ -409,11 +411,24 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         return false;
     }
 
+    private void refreshSoon() {
+        stepsText.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                refresh();
+            }
+        }, 400);
+    }
+
     private void showSteps(int total, int per) {
         int presses = (total + per - 1) / per;
+        float db = engine.dbPerPress(total, per);
+        String each = db > 0f
+                ? String.format(Locale.getDefault(), "each about %.1f dB louder or quieter", db)
+                : "each the same change in loudness";
         stepsText.setText(String.format(Locale.getDefault(),
-                "%d steps, %d per press: %d presses from silent to full, each the same change in loudness.",
-                total, per, presses));
+                "%d steps, %d per press: %d presses from silent to full, %s.",
+                total, per, presses, each));
     }
 
     private void refresh() {

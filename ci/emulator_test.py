@@ -191,7 +191,7 @@ def tap_text(pattern, scrolls=6):
             sh("input tap %d %d" % (x, y))
             return m.group(1)
         if i < scrolls:
-            sh("input swipe 500 1600 500 700 300")
+            sh("input swipe 12 1600 12 700 300")
             time.sleep(1)
             ui = ui_dump()
     return None
@@ -366,7 +366,7 @@ def main():
                    "hal_db": hal, "dir": "down" if down else "up"}
             # Coming from level 0 the music is silent, so the loudest output is some other
             # sound and there is nothing to compare a jump against
-            if around and hal is not None and prev is not None and prev_level != 0:
+            if around and hal is not None and prev is not None and prev_level != 0 and lv[0] != 0:
                 row["peak_over_db"] = round(max(around) - max(prev, hal), 2)
                 row["dip_db"] = round(min(prev, hal) - min(around), 2)
             prev = hal
@@ -597,7 +597,7 @@ def main():
             sh("input tap %d %d" % (x, y))
             tapped = True
             break
-        sh("input swipe 500 1600 500 600 300")
+        sh("input swipe 12 1600 12 600 300")
         time.sleep(1)
         sh("uiautomator dump /sdcard/ui.xml")
         ui = sh("cat /sdcard/ui.xml")

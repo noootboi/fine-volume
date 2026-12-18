@@ -173,6 +173,14 @@ final class VolumeEngine {
         return Math.max(1, Math.min(n, l));
     }
 
+    /** Loudness change of one press, in dB, from the last curve read (no waiting). */
+    float dbPerPress(int total, int per) {
+        float[] c = cachedCurve;
+        if (c == null || c.length < 2) return 0f;
+        float range = c[c.length - 1] - (c[1] - BELOW_FIRST_STEP_DB);
+        return range * per / Math.max(1, total);
+    }
+
     /** A level on the grid of presses (a multiple of the press size), at or below lvl. */
     int onGrid(int lvl) {
         int k = Math.max(1, perPress());
@@ -195,7 +203,7 @@ final class VolumeEngine {
      * volume, where the headphones do the volume), the speaker's curve is used, and failing
      * that an even spread.
      */
-    private float[] cachedCurve;
+    private volatile float[] cachedCurve;
     private int cachedOut = -1;
     private long cachedAt;
 
@@ -239,6 +247,15 @@ final class VolumeEngine {
     }
 
     private synchronized int outputType() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            try {
+                List<AudioDeviceInfo> route = am.getAudioDevicesForAttributes(
+                        new android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA).build());
+                if (route != null && !route.isEmpty()) return route.get(0).getType();
+            } catch (RuntimeException ignored) {
+            }
+        }
         int best = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
         int bestRank = 0;
         AudioDeviceInfo[] devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
@@ -279,7 +296,9 @@ final class VolumeEngine {
         int idx = stockIndex();
         if (!force && level >= 0 && fits(level, idx)) return;
         int saved = Prefs.level(ctx);
-        level = (active && saved >= 0 && fits(saved, idx)) ? saved : onGrid(levelAtOrBelow(idx));
+        // At a start nothing is covered yet, so allow the full room: the level chosen before
+        // stays, and the next change moves the step if it needs to
+        level = (active && saved >= 0 && fits(saved, idx, SLACK_DB)) ? saved : onGrid(levelAtOrBelow(idx));
         expectedIndex = idx;
         rampTo(active ? attenuationFor(level, idx, curve()) : 0f, RAMP_TICKS);
         notifyListeners();
@@ -347,7 +366,21 @@ final class VolumeEngine {
                 level, total(), expectedIndex, attenuation, stockIndex(), perPress(), stockMax()));
     }
 
+    /**
+     * The one-time permission may have been given while the app was running (from a
+     * computer): start finding playing apps then, without waiting for a restart.
+     */
+    private void startFindingIfAllowed() {
+        if (active && playbackCallback == null && Prefs.mode(ctx) == Prefs.MODE_GLOBAL && canFindApps()) {
+            Log.i(TAG, "permission to find apps is on now; finding playing apps");
+            watchPlayback();
+            scanSoon(0);
+            updateGlobalStatus();
+        }
+    }
+
     synchronized void step(int delta) {
+        startFindingIfAllowed();
         int cur = level();
         int idx = stockIndex();
         if (idx != expectedIndex) {
@@ -364,6 +397,7 @@ final class VolumeEngine {
     }
 
     synchronized void setLevel(int newLevel) {
+        startFindingIfAllowed();
         int total = total();
         if (newLevel < 0) newLevel = 0;
         if (newLevel > total) newLevel = total;
@@ -425,21 +459,23 @@ final class VolumeEngine {
 
     /** Whether an effect sits on a playing app's own sound (not just the shared output). */
     private synchronized boolean hasTrackEffects() {
-        return playingCovered || !sessionEffects.isEmpty();
+        return !foundEffects.isEmpty() || !sessionEffects.isEmpty();
     }
 
     /**
-     * How many steps above the lowest usable one the phone's step may stay. When the cut
-     * reaches the music app itself, the step moves a third as often (each move needs a fade);
-     * otherwise it stays as close as possible, so an app the cut misses is never much louder.
+     * How much louder than the level, in dB, the phone's own step may be while the cut makes
+     * up the difference. While the cut is on every playing app's own sound, the step stays
+     * put for several presses in a row, so those presses are exact changes of the cut and
+     * the step (and its brief fade) moves only now and then. Otherwise the step stays as
+     * close as it can, so an app the cut misses is never much louder.
      */
-    private synchronized int slack() {
-        if (!hasTrackEffects()) return 0;
-        // The equaliser fallback can only cut about 15 dB, too little for the extra step
-        if (globalEffect != null && !(globalEffect instanceof DynamicsProcessing)) return 0;
-        for (AudioEffect e : foundEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0;
-        for (AudioEffect e : sessionEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0;
-        return SLACK_STEPS;
+    private synchronized float slackDb() {
+        if (!playingCovered && sessionEffects.isEmpty()) return 0f;
+        // The equaliser fallback can only cut about 15 dB, too little for the extra room
+        if (globalEffect != null && !(globalEffect instanceof DynamicsProcessing)) return 0f;
+        for (AudioEffect e : foundEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0f;
+        for (AudioEffect e : sessionEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0f;
+        return SLACK_DB;
     }
 
     /** Moves the phone's step if it no longer suits the level (after a cut came or went). */
@@ -455,16 +491,28 @@ final class VolumeEngine {
 
     /** Whether the phone's step idx can play fine level lvl with a cut of 0 dB or less. */
     boolean fits(int lvl, int idx) {
+        return fits(lvl, idx, slackDb());
+    }
+
+    private boolean fits(int lvl, int idx, float room) {
         int lo = indexFor(lvl);
         if (lvl <= 0) return idx == lo;
-        return idx >= lo && idx <= Math.min(stockMax(), lo + slack());
+        if (idx < lo || idx > stockMax()) return false;
+        if (idx == lo) return true;
+        float[] c = curve();
+        return c[idx] - targetDb(lvl, c) <= room + 0.01f;
     }
 
     /** The phone's step for lvl: the current one if it fits, else one that leaves room. */
     private int planIndex(int lvl, int cur) {
         if (fits(lvl, cur)) return cur;
         int lo = indexFor(lvl);
-        if (cur < lo) return Math.min(stockMax(), lo + slack());
+        if (cur < lo) {
+            // Going up: as high as the room allows, so the next presses up need no step change
+            int best = lo;
+            for (int i = lo + 1; i <= stockMax(); i++) if (fits(lvl, i)) best = i;
+            return best;
+        }
         return lo;
     }
 
@@ -474,7 +522,8 @@ final class VolumeEngine {
         int cur = level();
         Prefs.setSteps(ctx, newTotal, newPerPress);
         int scaled = Math.round(cur * (float) total() / oldTotal);
-        setLevel(onGrid(scaled));
+        int k = Math.max(1, perPress());
+        setLevel(Math.min(total(), Math.round(scaled / (float) k) * k));
     }
 
     private synchronized void setStockIndex(int idx) {
@@ -548,6 +597,20 @@ final class VolumeEngine {
     /** A music app opened a sound session and asked for effects on it. */
     synchronized void addSession(int session) {
         if (session <= 0 || sessionEffects.containsKey(session)) return;
+        if (active && Prefs.mode(ctx) == Prefs.MODE_GLOBAL && canFindApps()) {
+            // A music app announced its sound before playing: put the cut on now, so it's
+            // there from the first note; the next scan confirms it
+            if (!foundEffects.containsKey(session)) {
+                AudioEffect e = createGain(session);
+                if (e != null) {
+                    setGain(e, attenuation);
+                    foundEffects.put(session, e);
+                    Log.i(TAG, "found announced session " + session);
+                }
+            }
+            scanSoon(0);
+            return;
+        }
         if (!active || Prefs.mode(ctx) != Prefs.MODE_PER_APP) return;
         AudioEffect e = createGain(session);
         if (e == null) return;
@@ -671,18 +734,19 @@ final class VolumeEngine {
     private void scanSessions() {
         final Set<Integer> playing = new HashSet<Integer>();
         final Set<Integer> known = new HashSet<Integer>();
-        if (!readSessions(playing, known)) return;
+        final Set<Integer> media = new HashSet<Integer>();
+        if (!readSessions(playing, known, media)) return;
         // The changes (easing a cut in, moving the phone's step) run on the volume thread
         // with the presses, so a press never waits behind a scan
         later(new Runnable() {
             @Override
             public void run() {
-                applyScan(playing, known);
+                applyScan(playing, known, media);
             }
         });
     }
 
-    private void applyScan(Set<Integer> playing, Set<Integer> known) {
+    private void applyScan(Set<Integer> playing, Set<Integer> known, Set<Integer> media) {
         synchronized (this) {
             if (!active || Prefs.mode(ctx) != Prefs.MODE_GLOBAL) return;
             boolean changed = false;
@@ -698,7 +762,7 @@ final class VolumeEngine {
             // Playing apps first, then paused ones, so the cut is already on an app's sound
             // the moment it starts or resumes
             List<Integer> order = new ArrayList<Integer>(playing);
-            for (Integer id : known) if (!playing.contains(id)) order.add(id);
+            for (Integer id : media) if (!playing.contains(id)) order.add(id);
             for (Integer id : order) {
                 if (foundEffects.containsKey(id)) continue;
                 AudioEffect e = createGain(id);
@@ -706,19 +770,25 @@ final class VolumeEngine {
                     Log.w(TAG, "couldn't attach to session " + id);
                     continue;
                 }
-                rampIn(e, attenuation);
+                boolean isPlaying = playing.contains(id);
+                boolean allAfter = true;
+                for (Integer p : playing) if (!p.equals(id) && !foundEffects.containsKey(p)) allAfter = false;
+                // When this makes every playing app covered, the shared cut eases out as
+                // this one eases in
+                rampIn(e, attenuation, isPlaying && allAfter && !playingCovered);
                 foundEffects.put(id, e);
                 changed = true;
-                if (playing.contains(id)) {
-                    // This playing app now has its own cut, so the shared one is off from here
-                    playingCovered = true;
+                if (isPlaying) {
+                    if (allAfter) playingCovered = true;
                     Log.i(TAG, "found playing session " + id);
                 } else {
                     Log.i(TAG, "found paused session " + id);
                 }
             }
-            boolean covered = false;
-            for (Integer id : playing) if (foundEffects.containsKey(id)) covered = true;
+            // The shared cut is off only while every playing app has its own (or nothing plays
+            // and the apps that might are covered), so no playing sound goes uncut
+            boolean covered = !foundEffects.isEmpty();
+            for (Integer id : playing) if (!foundEffects.containsKey(id)) covered = false;
             if (covered != playingCovered) {
                 playingCovered = covered;
                 changed = true;
@@ -736,7 +806,7 @@ final class VolumeEngine {
      * Reads the media sessions of apps from the audio service's report. Returns false if
      * the report was refused, cut short or not understood, so nothing is let go by mistake.
      */
-    private static boolean readSessions(Set<Integer> playing, Set<Integer> known) {
+    private static boolean readSessions(Set<Integer> playing, Set<Integer> known, Set<Integer> media) {
         final java.lang.Process p;
         try {
             p = new ProcessBuilder("/system/bin/dumpsys", "audio").redirectErrorStream(true).start();
@@ -792,6 +862,9 @@ final class VolumeEngine {
                 if (line.contains("state:released")) continue;
                 known.add(session);
                 if (line.contains("state:started")) playing.add(session);
+                // Paused players get the cut ahead of time only for media (a game's sound
+                // would lose its low-delay path)
+                if (!line.contains("usage=USAGE_GAME")) media.add(session);
             }
             if (timedOut.get() || !sawPlayers || !ended) {
                 Log.w(TAG, "audio report incomplete (players list found: " + sawPlayers + ")");
@@ -836,10 +909,10 @@ final class VolumeEngine {
     private static final float DUCK_DB = 18f;
     private static final int DUCK_TICKS = 10;
     private static final long DUCK_HOLD_MS = 20;
-    /** How many stock steps above the lowest usable one the phone's step may stay. */
-    private static final int SLACK_STEPS = 2;
+    /** How much louder than the level the phone's own step may be, cut back by the effect. */
+    private static final float SLACK_DB = 10f;
     /** A step change this soon after this app's own is the phone adjusting it. */
-    private static final long ECHO_WINDOW_MS = 1000;
+    private static final long ECHO_WINDOW_MS = 1200;
     private long lastOwnStepAt;
     private boolean reasserted;
 
@@ -897,8 +970,8 @@ final class VolumeEngine {
      * Eases a newly attached effect in. While the shared effect is still cutting, its cut is
      * eased out at the same time, so the sound isn't cut twice and then let go in one go.
      */
-    private void rampIn(AudioEffect e, float db) {
-        boolean cross = !playingCovered && globalEffect != null;
+    private void rampIn(AudioEffect e, float db, boolean fromShared) {
+        boolean cross = fromShared && globalEffect != null;
         int n = ticks(0f, db, RAMP_TICKS);
         double a = amp(db);
         for (int i = 1; i < n; i++) {
@@ -1042,7 +1115,7 @@ final class VolumeEngine {
                     .append(" expectedStep=").append(expectedIndex).append(" phoneStep=").append(stockIndex())
                     .append('/').append(stockMax()).append(" min=").append(stockMin())
                     .append(String.format(java.util.Locale.US, " cut=%.2fdB", attenuation))
-                    .append(" slack=").append(slack()).append(" covered=").append(playingCovered)
+                    .append(" roomDb=").append(slackDb()).append(" covered=").append(playingCovered)
                     .append(" volumeAtDevice=").append(volumeAtDevice).append(" output=").append(outputType()).append('\n');
             float[] c = curve();
             b.append("curve dB:");
@@ -1076,6 +1149,12 @@ final class VolumeEngine {
         boolean inTracks = false;
         for (String line : run("/system/bin/dumpsys", "media.audio_flinger")) {
             String t = line.trim();
+            if (!line.isEmpty() && !Character.isWhitespace(line.charAt(0)) && !line.startsWith("Output thread")) {
+                inTracks = false;
+                continue;
+            }
+            // No process or user numbers in the report
+            t = t.replaceAll("\\b\\d+/\\s*\\d+\\b", "-");
             if (line.startsWith("Output thread") || t.startsWith("Output devices:")
                     || t.startsWith("AudioStreamOut:") || t.startsWith("Standby:")
                     || t.contains("effects for session") || t.startsWith("- name:")
@@ -1094,8 +1173,8 @@ final class VolumeEngine {
             if (b.length() > 30000) break;
         }
         b.append("-- log --\n");
-        List<String> log = run("logcat", "-d", "-v", "time", "-t", "120", "-s", TAG + ":*");
-        for (String line : log) b.append(line).append('\n');
+        List<String> log = run("logcat", "-d", "-v", "time", "-s", TAG + ":*");
+        for (int i = Math.max(0, log.size() - 150); i < log.size(); i++) b.append(log.get(i)).append('\n');
         return b.toString();
     }
 
@@ -1111,8 +1190,23 @@ final class VolumeEngine {
     private static List<String> run(String... cmd) {
         List<String> out = new ArrayList<String>();
         java.lang.Process p = null;
+        Thread watchdog = null;
         try {
             p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            final java.lang.Process proc = p;
+            // Never wait long for a report that hangs
+            watchdog = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(6000);
+                        proc.destroy();
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            });
+            watchdog.setDaemon(true);
+            watchdog.start();
             BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
             String line;
             long end = android.os.SystemClock.uptimeMillis() + 5000;
@@ -1123,6 +1217,7 @@ final class VolumeEngine {
         } catch (Exception e) {
             out.add("couldn't run " + cmd[0] + ": " + e);
         } finally {
+            if (watchdog != null) watchdog.interrupt();
             if (p != null) p.destroy();
         }
         return out;

@@ -43,14 +43,28 @@ final class Prefs {
 
     static void setSteps(Context c, int total, int perPress) {
         SharedPreferences.Editor e = of(c).edit();
-        e.putInt("total", Math.max(MIN_TOTAL, Math.min(MAX_TOTAL, total)));
-        e.putInt("per_press", Math.max(MIN_PER_PRESS, Math.min(MAX_PER_PRESS, perPress)));
+        int k = Math.max(MIN_PER_PRESS, Math.min(MAX_PER_PRESS, perPress));
+        e.putInt("total", gridTotal(total, k));
+        e.putInt("per_press", k);
         // Settings from before, when each stock step was split into parts, no longer apply
         if (of(c).contains("split")) {
             e.remove("split");
             e.remove("level");
         }
         e.commit();
+    }
+
+    /**
+     * The total rounded to a whole number of presses, so the last press up is as big as
+     * every other one.
+     */
+    static int gridTotal(int total, int k) {
+        int t = Math.max(MIN_TOTAL, Math.min(MAX_TOTAL, total));
+        int n = Math.max(1, Math.round(t / (float) k));
+        t = n * k;
+        while (t > MAX_TOTAL) t -= k;
+        while (t < MIN_TOTAL) t += k;
+        return t;
     }
 
     /** Clears a level saved on the old scale (stock steps split into parts), once. */
