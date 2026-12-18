@@ -508,39 +508,58 @@ def main():
         return phone_music_index() == n
 
     # The phone nudges the step right after the app moved it (Bluetooth headphones
-    # reporting their volume back): the fine level must stay, not jump to a stock step
+    # reporting their volume back): the fine level must stay, not jump to a stock step.
+    # Presses up to just past the current step, then nudges the phone's step one higher
+    # straight after the app's own change lands.
     time.sleep(2)
     start_lv = last_level()
     echo = {}
-    for i in range(14):
-        key("KEYCODE_VOLUME_UP")
-        time.sleep(0.45)
-        lv = last_level()
-        if lv and start_lv and lv[2] != start_lv[2]:
-            t0 = time.time()
-            target = lv[2] + 1 if lv[2] < 15 else lv[2] - 1
-            echo = {"level": lv[0], "step": lv[2], "cut_db": lv[3], "echo_step": target}
+    if start_lv:
+        lvl0, step0, sp = start_lv[0], start_lv[2], split
+        presses = max(1, step0 * sp + 1 - lvl0)
+        mark = logcat_len()
+        key("KEYCODE_VOLUME_UP", presses)
+        # Wait for the app's step change (its fade takes about a third of a second)
+        t_end = time.time() + 3
+        changed_at = None
+        while time.time() < t_end:
+            if any("fading through a change" in l or "level=" in l for l in logcat_since(mark)[-5:]):
+                cur = phone_music_index()
+                if cur is not None and cur != step0:
+                    changed_at = time.time()
+                    break
+            time.sleep(0.05)
+        if changed_at:
+            cur = phone_music_index()
+            target = cur + 1 if cur < 15 else cur - 1
+            echo = {"presses": presses, "step_set_by_app": cur, "echo_step": target}
             echo["phone_took_echo"] = set_phone_step(target)
-            echo["echo_after_s"] = round(time.time() - t0 + 0.45, 2)
-            break
-    time.sleep(2.5)
-    after = last_level()
-    if echo and after:
-        echo.update({"level_after": after[0], "step_after": after[2], "cut_after_db": after[3]})
+            echo["echo_after_s"] = round(time.time() - changed_at, 2)
+            time.sleep(0.6)
+            mid = last_level()
+            echo["level_before_echo"] = lvl0 + presses
+            time.sleep(2.5)
+            after = last_level()
+            lines = logcat_since(mark)
+            echo["seen_as_nudge"] = any("phone moved the step" in l for l in lines)
+            echo["seen_as_outside_change"] = any("outside change" in l for l in lines)
+            if after:
+                echo.update({"level_after": after[0], "step_after": after[2],
+                             "phone_step_after": phone_music_index(), "cut_after_db": after[3]})
+            if echo["phone_took_echo"] and after:
+                results["checks"]["keeps_level_when_phone_nudges_step"] = (
+                    echo["seen_as_nudge"] and not echo["seen_as_outside_change"]
+                    and after[0] == lvl0 + presses and echo["phone_step_after"] == target)
     results["echo"] = echo
     note("phone nudges the step after a press: %s" % echo)
-    if echo.get("phone_took_echo"):
-        results["checks"]["keeps_level_when_phone_nudges_step"] = (
-            after is not None and after[0] == echo["level"] and after[2] == echo["echo_step"]
-            and abs(after[3] - echo["cut_db"]) > 0.5)
 
     # Someone else changes the volume well after the last press (the stock panel)
     time.sleep(2)
     mark = logcat_len()
-    took = set_phone_step(3)
+    took = set_phone_step(3 if phone_music_index() != 3 else 5)
     time.sleep(3)
-    followed = any("outside change to step 3" in l for l in logcat_since(mark))
-    note("outside change to step 3 took: %s, followed: %s" % (took, followed))
+    followed = any(("outside change to step %d" % phone_music_index()) in l for l in logcat_since(mark))
+    note("outside change to step 3 or 5 took: %s, followed: %s" % (took, followed))
     results["checks"]["follows_outside_change"] = followed
 
     # Per-app mode: switch it in the app, then the meter asks for effects on its session

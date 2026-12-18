@@ -257,6 +257,7 @@ final class VolumeEngine {
         level = newIndex * split();
         Prefs.setLevel(ctx, level);
         rampTo(0f, RAMP_TICKS);
+        logState();
         notifyListeners();
     }
 
@@ -286,7 +287,15 @@ final class VolumeEngine {
             rampTo(attenuationFor(level, idx, curve()), RAMP_TICKS);
         }
         Prefs.setLevel(ctx, level);
+        logState();
         notifyListeners();
+    }
+
+    /** The state after a change, as it ended up (the tests read this line). */
+    private synchronized void logState() {
+        Log.i(TAG, String.format(java.util.Locale.US,
+                "level=%d/%d step=%d cut=%.2fdB phoneStep=%d split=%d max=%d",
+                level, total(), expectedIndex, attenuation, stockIndex(), split(), stockMax()));
     }
 
     synchronized void step(int delta) {
@@ -327,9 +336,7 @@ final class VolumeEngine {
             }
         }
         Prefs.setLevel(ctx, level);
-        Log.i(TAG, String.format(java.util.Locale.US,
-                "level=%d/%d step=%d cut=%.2fdB phoneStep=%d split=%d max=%d",
-                level, total, idx, atten, stockIndex(), split(), stockMax()));
+        logState();
         notifyListeners();
     }
 
@@ -464,6 +471,10 @@ final class VolumeEngine {
             int idx = indexFor(level);
             if (stockIndex() > idx) {
                 expectedIndex = idx;
+                if (hasTrackEffects() && !volumeAtDevice) {
+                    rampTo(attenuation - DUCK_DB, DUCK_TICKS);
+                    pauseForPhone(DUCK_HOLD_MS + CUT_SETTLE_MS);
+                }
                 setStockIndex(idx);
                 pauseForPhone(STEP_SETTLE_MS);
             }
@@ -571,7 +582,7 @@ final class VolumeEngine {
         playbackCallback = new AudioManager.AudioPlaybackCallback() {
             @Override
             public void onPlaybackConfigChanged(List<android.media.AudioPlaybackConfiguration> configs) {
-                scanSoon(300);
+                scanSoon(0);
             }
         };
         am.registerAudioPlaybackCallback(playbackCallback, scanner());
@@ -596,9 +607,20 @@ final class VolumeEngine {
 
     /** Puts the cut on every app that is playing media, and lets go of apps that stopped. */
     private void scanSessions() {
-        Set<Integer> playing = new HashSet<Integer>();
-        Set<Integer> known = new HashSet<Integer>();
+        final Set<Integer> playing = new HashSet<Integer>();
+        final Set<Integer> known = new HashSet<Integer>();
         if (!readSessions(playing, known)) return;
+        // The changes (easing a cut in, moving the phone's step) run on the volume thread
+        // with the presses, so a press never waits behind a scan
+        later(new Runnable() {
+            @Override
+            public void run() {
+                applyScan(playing, known);
+            }
+        });
+    }
+
+    private void applyScan(Set<Integer> playing, Set<Integer> known) {
         synchronized (this) {
             if (!active || Prefs.mode(ctx) != Prefs.MODE_GLOBAL) return;
             boolean changed = false;
@@ -728,7 +750,7 @@ final class VolumeEngine {
     private long lastPressRetry;
 
     /** How long the phone takes to apply a new step of its own, with some room. */
-    private static final long STEP_SETTLE_MS = 50;
+    private static final long STEP_SETTLE_MS = 60;
     /** Before raising the phone's step: time for the cut to reach the sound (two buffers). */
     private static final long CUT_SETTLE_MS = 40;
     /** The same when the headphones do the volume themselves (Bluetooth absolute volume). */
@@ -739,12 +761,12 @@ final class VolumeEngine {
     private static final int RAMP_TICKS = 8;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
-    private static final int DUCK_TICKS = 8;
-    private static final long DUCK_HOLD_MS = 0;
+    private static final int DUCK_TICKS = 10;
+    private static final long DUCK_HOLD_MS = 20;
     /** How many stock steps above the lowest usable one the phone's step may stay. */
     private static final int SLACK_STEPS = 2;
     /** A step change this soon after this app's own is the phone adjusting it. */
-    private static final long ECHO_WINDOW_MS = 1500;
+    private static final long ECHO_WINDOW_MS = 1000;
     private long lastOwnStepAt;
     private boolean reasserted;
 
@@ -846,6 +868,7 @@ final class VolumeEngine {
         for (Map.Entry<Integer, AudioEffect> en : foundEffects.entrySet()) {
             AudioEffect e = en.getValue();
             if (!e.hasControl()) {
+                Log.w(TAG, "another app took the effect on session " + en.getKey() + "; taking it back");
                 e.release();
                 e = createGain(en.getKey());
                 if (e == null) continue;
