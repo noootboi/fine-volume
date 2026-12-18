@@ -241,11 +241,51 @@ final class VolumeEngine {
     /** Someone else (the stock volume panel, a headset button, a Bluetooth device) changed it. */
     synchronized void onSystemVolumeChanged(int newIndex) {
         if (newIndex == expectedIndex) return;
+        if (active && level > 0 && newIndex > 0 && Math.abs(newIndex - expectedIndex) <= 1
+                && android.os.SystemClock.uptimeMillis() - lastOwnStepAt < ECHO_WINDOW_MS) {
+            // Just after this app moved the step, the phone moved it one more (Bluetooth
+            // headphones reporting their volume back, a volume limit). That's the phone
+            // adjusting this app's change, not someone choosing a stock step, so keep the
+            // fine level instead of jumping to the stock one.
+            Log.i(TAG, "phone moved the step to " + newIndex + " right after this app set "
+                    + expectedIndex + "; keeping level " + level);
+            keepLevelAt(newIndex);
+            return;
+        }
         Log.i(TAG, "outside change to step " + newIndex);
         expectedIndex = newIndex;
         level = newIndex * split();
         Prefs.setLevel(ctx, level);
         rampTo(0f, RAMP_TICKS);
+        notifyListeners();
+    }
+
+    /**
+     * The phone is at step idx, not the one this app chose. Plays the same fine level there
+     * with a different cut if it can; if the step is too low for it, puts this app's step back
+     * once, and failing that plays the loudest level the step allows.
+     */
+    private synchronized void keepLevelAt(int idx) {
+        expectedIndex = idx;
+        if (idx >= indexFor(level) && idx > 0) {
+            rampTo(attenuationFor(level, idx, curve()), RAMP_TICKS);
+        } else if (!reasserted) {
+            reasserted = true;
+            int want = planIndex(level, idx);
+            expectedIndex = want;
+            changeStep(want, attenuationFor(level, want, curve()));
+            int got = stockIndex();
+            if (got != want) {
+                Log.i(TAG, "phone kept step " + got + " instead of " + want);
+                expectedIndex = got;
+                if (got < indexFor(level)) level = got * split();
+                rampTo(attenuationFor(level, got, curve()), RAMP_TICKS);
+            }
+        } else {
+            level = Math.min(level, idx * split());
+            rampTo(attenuationFor(level, idx, curve()), RAMP_TICKS);
+        }
+        Prefs.setLevel(ctx, level);
         notifyListeners();
     }
 
@@ -273,10 +313,18 @@ final class VolumeEngine {
         }
         level = newLevel;
         expectedIndex = idx;
+        reasserted = false;
         if (idx == oldIdx) {
             rampTo(atten, RAMP_TICKS);
         } else {
             changeStep(idx, atten);
+            int got = stockIndex();
+            if (got != idx) {
+                // The phone didn't take the step (a volume limit, Do Not Disturb, the
+                // headphones' own volume): play the level at the step it did take
+                Log.i(TAG, "phone set step " + got + " instead of " + idx);
+                keepLevelAt(got);
+            }
         }
         Prefs.setLevel(ctx, level);
         Log.i(TAG, String.format(java.util.Locale.US,
@@ -321,7 +369,7 @@ final class VolumeEngine {
 
     /**
      * How many steps above the lowest usable one the phone's step may stay. When the cut
-     * reaches the music app itself, the step moves half as often (each move needs a fade);
+     * reaches the music app itself, the step moves a third as often (each move needs a fade);
      * otherwise it stays as close as possible, so an app the cut misses is never much louder.
      */
     private synchronized int slack() {
@@ -330,7 +378,7 @@ final class VolumeEngine {
         if (globalEffect != null && !(globalEffect instanceof DynamicsProcessing)) return 0;
         for (AudioEffect e : foundEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0;
         for (AudioEffect e : sessionEffects.values()) if (!(e instanceof DynamicsProcessing)) return 0;
-        return 1;
+        return SLACK_STEPS;
     }
 
     /** Moves the phone's step if it no longer suits the level (after a cut came or went). */
@@ -370,6 +418,7 @@ final class VolumeEngine {
 
     private synchronized void setStockIndex(int idx) {
         if (am.getStreamVolume(STREAM) == idx) return;
+        lastOwnStepAt = android.os.SystemClock.uptimeMillis();
         try {
             am.setStreamVolume(STREAM, idx, 0);
         } catch (SecurityException e) {
@@ -679,7 +728,7 @@ final class VolumeEngine {
     private long lastPressRetry;
 
     /** How long the phone takes to apply a new step of its own, with some room. */
-    private static final long STEP_SETTLE_MS = 90;
+    private static final long STEP_SETTLE_MS = 50;
     /** Before raising the phone's step: time for the cut to reach the sound (two buffers). */
     private static final long CUT_SETTLE_MS = 40;
     /** The same when the headphones do the volume themselves (Bluetooth absolute volume). */
@@ -690,8 +739,14 @@ final class VolumeEngine {
     private static final int RAMP_TICKS = 8;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
-    private static final int DUCK_TICKS = 12;
-    private static final long DUCK_HOLD_MS = 30;
+    private static final int DUCK_TICKS = 8;
+    private static final long DUCK_HOLD_MS = 0;
+    /** How many stock steps above the lowest usable one the phone's step may stay. */
+    private static final int SLACK_STEPS = 2;
+    /** A step change this soon after this app's own is the phone adjusting it. */
+    private static final long ECHO_WINDOW_MS = 1500;
+    private long lastOwnStepAt;
+    private boolean reasserted;
 
     /** True when the current output does its own volume (no usable loudness curve). */
     private volatile boolean volumeAtDevice;
