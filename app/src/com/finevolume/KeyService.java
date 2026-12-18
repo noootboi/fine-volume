@@ -54,12 +54,27 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         engine.addListener(this);
         if (Prefs.enabled(this) && !VolumeService.isRunning()) VolumeService.start(this);
-        Log.i(VolumeEngine.TAG, "volume buttons connected");
+        audioMode = am.getMode();
+        if (Build.VERSION.SDK_INT >= 31) {
+            AudioManager.OnModeChangedListener l = new AudioManager.OnModeChangedListener() {
+                @Override
+                public void onModeChanged(int mode) {
+                    audioMode = mode;
+                }
+            };
+            am.addOnModeChangedListener(getMainExecutor(), l);
+            modeListener = l;
+        }
+        Diag.i("volume buttons connected");
     }
 
     @Override
     public boolean onUnbind(android.content.Intent intent) {
         if (engine != null) engine.removeListener(this);
+        if (Build.VERSION.SDK_INT >= 31 && modeListener != null) {
+            am.removeOnModeChangedListener((AudioManager.OnModeChangedListener) modeListener);
+            modeListener = null;
+        }
         hidePanel();
         return super.onUnbind(intent);
     }
@@ -70,10 +85,16 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
             return false;
         }
-        // Only the volume buttons are logged, never other keys
-        Log.i(VolumeEngine.TAG, " key " + (code == KeyEvent.KEYCODE_VOLUME_UP ? "volume up" : "volume down")
-                + (event.getAction() == KeyEvent.ACTION_DOWN ? " pressed" : " released"));
         boolean up = code == KeyEvent.KEYCODE_VOLUME_UP;
+        long now = event.getEventTime();
+        long lastEvent = up ? lastUpEventAt : lastDownEventAt;
+        // Only the volume buttons are logged, never other keys
+        Diag.i(" key " + (up ? "volume up" : "volume down")
+                + (event.getAction() == KeyEvent.ACTION_DOWN ? " pressed" : " released")
+                + " repeat=" + event.getRepeatCount() + " gap=" + (lastEvent == 0 ? -1 : now - lastEvent)
+                + "ms late=" + (android.os.SystemClock.uptimeMillis() - now) + "ms");
+        if (up) lastUpEventAt = now;
+        else lastDownEventAt = now;
         if (event.getAction() == KeyEvent.ACTION_UP) {
             // Only swallow the release of a press this service took
             boolean took = up ? consumedUp : consumedDown;
@@ -82,16 +103,48 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             return took;
         }
         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+        boolean held = up ? consumedUp : consumedDown;
+        if (event.getRepeatCount() > 0) {
+            // The button is being held. One press is one step: repeats count only once it has
+            // been held a while, and then no faster than a few a second
+            if (!held) return false;
+            long heldFor = now - event.getDownTime();
+            long lastStep = up ? lastUpStepAt : lastDownStepAt;
+            if (heldFor >= HOLD_BEFORE_REPEAT_MS && now - lastStep >= REPEAT_EVERY_MS) {
+                engine.stepAsync(up ? 1 : -1);
+                if (up) lastUpStepAt = now;
+                else lastDownStepAt = now;
+                showPanelSoon();
+            }
+            return true;
+        }
+        if (lastEvent != 0 && now - lastEvent < BOUNCE_MS) {
+            // A second press this soon is the button bouncing, not a person: one step only
+            Diag.i("ignored a bounce of the volume button");
+            if (up) consumedUp = true;
+            else consumedDown = true;
+            return true;
+        }
         if (!shouldHandle()) {
-            Log.i(VolumeEngine.TAG, "key passed to the phone: enabled=" + Prefs.enabled(this)
-                    + " active=" + engine.isActive() + " mode=" + am.getMode());
+            Diag.i("key passed to the phone: enabled=" + Prefs.enabled(this)
+                    + " active=" + engine.isActive() + " mode=" + audioMode);
             return false;
         }
 
         // Answer straight away; the volume change and the panel follow a moment later
         engine.stepAsync(up ? 1 : -1);
-        if (up) consumedUp = true;
-        else consumedDown = true;
+        if (up) {
+            consumedUp = true;
+            lastUpStepAt = now;
+        } else {
+            consumedDown = true;
+            lastDownStepAt = now;
+        }
+        showPanelSoon();
+        return true;
+    }
+
+    private void showPanelSoon() {
         if (Prefs.panel(this)) {
             handler.post(new Runnable() {
                 @Override
@@ -100,8 +153,21 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
                 }
             });
         }
-        return true;
     }
+
+    /** A press must be held this long before it repeats. */
+    private static final long HOLD_BEFORE_REPEAT_MS = 600;
+    /** While held, at most one step this often. */
+    private static final long REPEAT_EVERY_MS = 150;
+    /** A second press of the same button within this time is a bounce. */
+    private static final long BOUNCE_MS = 60;
+    private long lastUpEventAt;
+    private long lastDownEventAt;
+    private long lastUpStepAt;
+    private long lastDownStepAt;
+    /** The phone's audio mode (normal, call, ringing), kept up to date without asking each press. */
+    private volatile int audioMode = AudioManager.MODE_NORMAL;
+    private Object modeListener;
 
     private boolean shouldHandle() {
         if (!Prefs.enabled(this)) return false;
@@ -111,7 +177,8 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             return false;
         }
         // Calls and a ringing phone keep the stock buttons (to change call volume or silence it)
-        return am.getMode() == AudioManager.MODE_NORMAL;
+        int mode = Build.VERSION.SDK_INT >= 31 && modeListener != null ? audioMode : am.getMode();
+        return mode == AudioManager.MODE_NORMAL;
     }
 
     // ---- Panel ----------------------------------------------------------------------------
@@ -204,7 +271,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
                 wm.addView(panel, lp);
                 panelShown = true;
             } catch (RuntimeException e) {
-                Log.w(VolumeEngine.TAG, "panel couldn't show: " + e);
+                Diag.w("panel couldn't show: " + e);
             }
         }
         scheduleHide();

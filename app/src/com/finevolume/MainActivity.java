@@ -67,6 +67,40 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         engine.addListener(this);
         if (Prefs.enabled(this) && !VolumeService.isRunning()) VolumeService.start(this);
         refresh();
+        showWhatsNew();
+    }
+
+    /** What changed in this version, shown once on the first open after an update. */
+    static final String[] WHATS_NEW = {
+        "Fine Volume now uses one gain on your phone's whole sound. It stays on all the time and only its amount changes, so the fades and dips are gone.",
+        "When your phone's own volume step has to move, the gain moves with it at the same moment, so the change is smooth.",
+        "One press is one step: a bouncing button or a slightly long press no longer moves two steps. Holding a button still moves several.",
+        "Choose how many steps there are and how many each press moves, under Number of steps.",
+        "If another equaliser or volume app uses your phone's gain effect, Fine Volume works alongside it with the phone's equaliser and says so on this screen.",
+        "Copy report now includes Fine Volume's recent log.",
+    };
+
+    private void showWhatsNew() {
+        long code;
+        String name;
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            code = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            name = pi.versionName;
+        } catch (Exception e) {
+            return;
+        }
+        android.content.SharedPreferences p = Prefs.of(this);
+        if (p.getLong("seen_version", -1) == code) return;
+        p.edit().putLong("seen_version", code).apply();
+        StringBuilder b = new StringBuilder();
+        for (String line : WHATS_NEW) b.append("\u2022 ").append(line).append("\n\n");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("What's new in Fine Volume " + name)
+                .setMessage(b.toString().trim())
+                .setPositiveButton("OK", null)
+                .show();
+        Diag.i("showed what's new for version " + name);
     }
 
     @Override
@@ -381,7 +415,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
                         android.content.ClipboardManager cm =
                                 (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                         cm.setPrimaryClip(android.content.ClipData.newPlainText("Fine Volume report", text));
-                        android.util.Log.i(VolumeEngine.TAG, "report copied, " + text.length() + " characters");
+                        Diag.i("report copied, " + text.length() + " characters");
                         android.widget.Toast.makeText(MainActivity.this, "Report copied", android.widget.Toast.LENGTH_SHORT).show();
                     }
                 });
@@ -466,7 +500,8 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         modeGlobal.setChecked(!perApp);
         modePerApp.setChecked(perApp);
         effectText.setText("Sound effect: " + engine.effectStatus());
-        int find = !perApp && !engine.canFindApps() ? View.VISIBLE : View.GONE;
+        // Finding each playing app is no longer needed: the system-wide gain covers them all
+        int find = View.GONE;
         findAppsHelp.setVisibility(find);
         shizukuButton.setVisibility(find);
         computerStep.setVisibility(find);

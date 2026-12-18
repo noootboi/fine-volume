@@ -53,7 +53,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
             c.startForegroundService(i);
         } catch (RuntimeException e) {
             // Android limits starting it from the background; the app or a reboot starts it
-            Log.w(VolumeEngine.TAG, "couldn't start the service: " + e);
+            Diag.w("couldn't start the service: " + e);
         }
     }
 

@@ -197,6 +197,31 @@ def tap_text(pattern, scrolls=6):
     return None
 
 
+def open_app():
+    """Opens Fine Volume's screen, closing the what's new pop-up if it shows."""
+    open_app()
+    time.sleep(2)
+    ui = ui_dump()
+    if "What's new" in ui or "What&apos;s new" in ui:
+        RESULTS_REF["whats_new_seen"] = True
+        m = re.search(r'text="OK"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui, re.I)
+        if m:
+            sh("input tap %d %d" % ((int(m.group(1)) + int(m.group(3))) // 2,
+                                     (int(m.group(2)) + int(m.group(4))) // 2))
+            time.sleep(1)
+
+
+RESULTS_REF = {}
+
+
+def press_raw(code, pattern):
+    """Sends a volume button's raw down (1) and up (0) events with the given pauses."""
+    c = KEY_CODES[code]
+    for value, pause in pattern:
+        uinput_send({"id": 1, "command": "inject", "events": [1, c, value, 0, 0, 0]})
+        time.sleep(pause)
+
+
 def dump_granted():
     return "android.permission.DUMP: granted=true" in sh("dumpsys package %s" % PKG)
 
@@ -237,8 +262,8 @@ def shizuku_test():
     if not up:
         return False
     sh("am force-stop %s" % SHIZUKU_PKG)
-    sh("am start -W -n %s/.MainActivity" % PKG)
-    time.sleep(3)
+    open_app()
+    time.sleep(1)
     tapped = tap_text("Turn on with Shizuku")
     note("Shizuku button tapped: %s" % bool(tapped))
     time.sleep(4)
@@ -292,7 +317,7 @@ def main():
     note("audio hardening: " + (hard.strip() or "enabled"))
 
     adb("logcat", "-c")
-    sh("am start -W -n %s/.MainActivity" % PKG)
+    open_app()
     time.sleep(5)
     screenshot("1-app.png")
     services = sh("dumpsys activity services %s" % PKG)
@@ -341,7 +366,7 @@ def main():
     # All the way down
     st = last_level()
     total = st[1] if st else 120
-    key("KEYCODE_VOLUME_DOWN", total + 4)
+    key("KEYCODE_VOLUME_DOWN", total // (st[5] if st else 1) + 4)
     time.sleep(2)
     lvl = last_level()
     note("after pressing down: %s" % (lvl,))
@@ -418,6 +443,29 @@ def main():
          % (start, end, end2, over))
     results["checks"]["no_jump_on_quick_presses"] = len(over) == 2 and max(over) <= 1.0
 
+    # One press is one step: a bouncing button (down, up, down, up within 20 ms) and a press
+    # held for almost half a second each move exactly one press
+    if KEY_MODE["mode"] == "uinput":
+        time.sleep(1.5)
+        a = last_level()
+        press_raw("KEYCODE_VOLUME_DOWN", [(1, 0.01), (0, 0.015), (1, 0.01), (0, 0.6)])
+        time.sleep(1.2)
+        b = last_level()
+        press_raw("KEYCODE_VOLUME_DOWN", [(1, 0.45), (0, 0.6)])
+        time.sleep(1.2)
+        c = last_level()
+        press_raw("KEYCODE_VOLUME_UP", [(1, 1.6), (0, 0.6)])
+        time.sleep(1.5)
+        d = last_level()
+        one = {"bounce": (a[0] - b[0]) if a and b else None,
+               "half_second_hold": (b[0] - c[0]) if b and c else None,
+               "long_hold_up": (d[0] - c[0]) if c and d else None}
+        results["one_press_moves"] = one
+        note("one press moves (in levels, press = %s): %s" % (per, one))
+        results["checks"]["bounce_is_one_step"] = one["bounce"] == per
+        results["checks"]["slightly_long_press_is_one_step"] = one["half_second_hold"] == per
+        results["checks"]["holding_repeats"] = (one["long_hold_up"] or 0) > per
+
     # The panel, shown right after a press
     key("KEYCODE_VOLUME_UP")
     time.sleep(0.4)
@@ -454,8 +502,9 @@ def main():
     changes = [b for a, b in zip(seq, seq[1:]) if b["step"] != a["step"] and abs(b["level"] - a["level"]) == per]
     results["step_changes"] = len(changes)
     results["step_change_dips_db"] = [b.get("dip_db") for b in changes]
-    results["checks"]["fades_around_step_changes"] = bool(changes) and all(
-        (b.get("dip_db") or 0) >= 8 for b in changes)
+    # The phone's step changes together with the gain, so the sound doesn't dip there
+    results["checks"]["smooth_step_changes"] = bool(changes) and all(
+        b.get("dip_db") is not None and b["dip_db"] <= 3.0 for b in changes)
     dips = [r["dip_db"] for r in rows + down_rows if "dip_db" in r]
     results["dips_db"] = dips
     note("largest jump above during a press %.2f dB, largest dip %.2f dB" % (max(peaks or [0]), max(dips or [0])))
@@ -570,9 +619,36 @@ def main():
     note("outside change to step 3 or 5 took: %s, followed: %s" % (took, followed))
     results["checks"]["follows_outside_change"] = followed
 
-    # The report the user can copy from the app, made while music plays
-    sh("am start -W -n %s/.MainActivity" % PKG)
+    # Like the user's phone: another app (an equaliser app) holds the gain effect on the
+    # whole output. Fine Volume must work alongside it with the equaliser, steps still even
+    sh("am start -S -W -n %s/.MeterActivity --ez hold_gain true" % METER_PKG)
     time.sleep(3)
+    open_app()
+    mark = logcat_len()
+    tap_text("Fine volume on", scrolls=0)
+    time.sleep(2)
+    tap_text("Fine volume on", scrolls=0)
+    time.sleep(4)
+    sh("am start -W -n %s/.MeterActivity" % METER_PKG)
+    time.sleep(3)
+    eq_lines = logcat_since(mark)
+    results["checks"]["works_beside_other_gain_app"] = any("system-wide equaliser ready" in l for l in eq_lines)
+    note("beside another gain app: %s" % [l.split("): ", 1)[-1] for l in eq_lines if "system-wide" in l or "another app" in l][:4])
+    key("KEYCODE_VOLUME_DOWN", 6)
+    time.sleep(2)
+    eq_rows = walk("eq", 8)
+    eq_h = [r for r in eq_rows if r.get("hal_db") is not None]
+    eq_rises = [round(b2["hal_db"] - a2["hal_db"], 2) for a2, b2 in zip(eq_h, eq_h[1:]) if b2["level"] == a2["level"] + per]
+    results["eq_rises_db"] = eq_rises
+    results["eq_rows"] = eq_rows
+    results["checks"]["even_steps_beside_other_gain_app"] = (
+        len(eq_rises) >= 5 and min(eq_rises) >= 0.3 and max(eq_rises) - min(eq_rises) <= 1.5)
+    eq_peaks = [r["peak_over_db"] for r in eq_rows if "peak_over_db" in r]
+    results["checks"]["no_jump_beside_other_gain_app"] = bool(eq_peaks) and max(eq_peaks) <= 1.0
+
+    # The report the user can copy from the app, made while music plays
+    open_app()
+    time.sleep(1)
     mark = logcat_len()
     report_tapped = tap_text("Copy report", scrolls=10)
     time.sleep(8)
@@ -580,11 +656,12 @@ def main():
     note("report button tapped: %s, %s" % (report_tapped, copied[-1:] ))
     m = re.search(r"report copied, (\d+) characters", copied[-1]) if copied else None
     results["checks"]["report_copies"] = bool(m) and int(m.group(1)) > 500
+    results["checks"]["whats_new_shown"] = bool(RESULTS_REF.get("whats_new_seen"))
     screenshot("4-report.png")
 
     # Per-app mode: switch it in the app, then the meter asks for effects on its session
-    sh("am start -W -n %s/.MainActivity" % PKG)
-    time.sleep(3)
+    open_app()
+    time.sleep(1)
     sh("uiautomator dump /sdcard/ui.xml")
     ui = sh("cat /sdcard/ui.xml")
     save("ui-main.xml", ui)
@@ -625,7 +702,7 @@ def main():
     save("crash-log.txt", crash)
     results["checks"]["no_crash"] = PKG not in crash
     save("logcat.txt", adb("logcat", "-d", "-v", "time"))
-    sh("am start -W -n %s/.MainActivity" % PKG)
+    open_app()
     time.sleep(2)
     screenshot("4-app-end.png")
 

@@ -6,6 +6,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.media.audiofx.AudioEffect;
+import android.media.audiofx.DynamicsProcessing;
 import android.media.audiofx.Visualizer;
 import android.os.Bundle;
 import android.os.Handler;
@@ -43,9 +44,24 @@ public class MeterActivity extends Activity {
         setContentView(view);
     }
 
+    /** Stands in for an equaliser app that holds the gain effect on the whole output. */
+    private static DynamicsProcessing held;
+
     @Override
     protected void onResume() {
         super.onResume();
+        if (held == null && getIntent().getBooleanExtra("hold_gain", false)) {
+            try {
+                DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
+                        DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION, 2,
+                        true, 4, false, 0, false, 0, false).build();
+                held = new DynamicsProcessing(1337, 0, cfg);
+                held.setEnabled(true);
+                Log.i("FVMeter", "holding the gain effect on the whole output, control=" + held.hasControl());
+            } catch (Throwable t) {
+                Log.i("FVMeter", "couldn't hold the gain effect: " + t);
+            }
+        }
         int frames = RATE;
         short[] data = new short[frames];
         for (int i = 0; i < frames; i++) {

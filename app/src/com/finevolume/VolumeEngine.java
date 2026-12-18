@@ -154,7 +154,7 @@ final class VolumeEngine {
     float targetDb(int lvl, float[] curve) {
         if (lvl <= 0) return curve[0];
         int n = Math.max(1, total());
-        float lo = curve[1] - BELOW_FIRST_STEP_DB;
+        float lo = curve[1] - belowFirstStepDb();
         float hi = curve[curve.length - 1];
         if (lvl >= n) return hi;
         return lo + (hi - lo) * lvl / n;
@@ -166,7 +166,7 @@ final class VolumeEngine {
         float[] c = curve();
         if (idx >= c.length) idx = c.length - 1;
         int n = Math.max(1, total());
-        float lo = c[1] - BELOW_FIRST_STEP_DB;
+        float lo = c[1] - belowFirstStepDb();
         float hi = c[c.length - 1];
         if (hi - lo < 0.1f) return n;
         int l = (int) Math.floor((c[idx] - lo) / (hi - lo) * n + 1e-3);
@@ -177,7 +177,7 @@ final class VolumeEngine {
     float dbPerPress(int total, int per) {
         float[] c = cachedCurve;
         if (c == null || c.length < 2) return 0f;
-        float range = c[c.length - 1] - (c[1] - BELOW_FIRST_STEP_DB);
+        float range = c[c.length - 1] - (c[1] - belowFirstStepDb());
         return range * per / Math.max(1, total);
     }
 
@@ -313,12 +313,12 @@ final class VolumeEngine {
             // headphones reporting their volume back, a volume limit). That's the phone
             // adjusting this app's change, not someone choosing a stock step, so keep the
             // fine level instead of jumping to the stock one.
-            Log.i(TAG, "phone moved the step to " + newIndex + " right after this app set "
+            Diag.i("phone moved the step to " + newIndex + " right after this app set "
                     + expectedIndex + "; keeping level " + level);
             keepLevelAt(newIndex);
             return;
         }
-        Log.i(TAG, "outside change to step " + newIndex);
+        Diag.i("outside change to step " + newIndex);
         expectedIndex = newIndex;
         // The nearest level on the press grid that this step can play, so later presses
         // keep moving by the same amount
@@ -345,13 +345,14 @@ final class VolumeEngine {
             changeStep(want, attenuationFor(level, want, curve()));
             int got = stockIndex();
             if (got != want) {
-                Log.i(TAG, "phone kept step " + got + " instead of " + want);
+                // Keep the level (so the next press moves one press from here); the sound is
+                // a little quieter than it should be until the step can be set
+                Diag.i("phone kept step " + got + " instead of " + want + "; keeping level " + level);
                 expectedIndex = got;
-                if (got < indexFor(level)) level = onGrid(levelAtOrBelow(got));
                 rampTo(attenuationFor(level, got, curve()), RAMP_TICKS);
             }
         } else {
-            level = Math.min(level, onGrid(levelAtOrBelow(idx)));
+            Diag.i("phone keeps step " + idx + "; keeping level " + level);
             rampTo(attenuationFor(level, idx, curve()), RAMP_TICKS);
         }
         Prefs.setLevel(ctx, level);
@@ -361,7 +362,7 @@ final class VolumeEngine {
 
     /** The state after a change, as it ended up (the tests read this line). */
     private synchronized void logState() {
-        Log.i(TAG, String.format(java.util.Locale.US,
+        Diag.i(String.format(java.util.Locale.US,
                 "level=%d/%d step=%d cut=%.2fdB phoneStep=%d per=%d max=%d",
                 level, total(), expectedIndex, attenuation, stockIndex(), perPress(), stockMax()));
     }
@@ -371,8 +372,9 @@ final class VolumeEngine {
      * computer): start finding playing apps then, without waiting for a restart.
      */
     private void startFindingIfAllowed() {
-        if (active && playbackCallback == null && Prefs.mode(ctx) == Prefs.MODE_GLOBAL && canFindApps()) {
-            Log.i(TAG, "permission to find apps is on now; finding playing apps");
+        // Finding each playing app is no longer used: the system-wide effect covers them all
+        if (false) {
+            Diag.i("permission to find apps is on now; finding playing apps");
             watchPlayback();
             scanSoon(0);
             updateGlobalStatus();
@@ -419,7 +421,7 @@ final class VolumeEngine {
             if (got != idx) {
                 // The phone didn't take the step (a volume limit, Do Not Disturb, the
                 // headphones' own volume): play the level at the step it did take
-                Log.i(TAG, "phone set step " + got + " instead of " + idx);
+                Diag.i("phone set step " + got + " instead of " + idx);
                 keepLevelAt(got);
             }
         }
@@ -440,12 +442,19 @@ final class VolumeEngine {
             // With an effect on the music app's own sound, Android applies a change of the
             // phone's step in one go instead of easing it in, which clicks. Fade the music
             // down for a moment so the change happens quietly, then fade back in.
-            Log.i(TAG, "fading through a change of the phone's step");
+            Diag.i("fading through a change of the phone's step");
             rampTo(Math.min(attenuation, atten) - DUCK_DB, DUCK_TICKS);
             pauseForPhone(DUCK_HOLD_MS + CUT_SETTLE_MS);
             setStockIndex(idx);
             pauseForPhone(settle);
             rampTo(atten, DUCK_TICKS);
+        } else if (!volumeAtDevice) {
+            // The cut is on the whole output, after the phone's own volume, and the phone
+            // eases its own step changes. So move both at once: the gain glides over a few
+            // milliseconds and the phone's step changes halfway through, and the two
+            // changes cancel out instead of one landing before the other.
+            Diag.i("moving the phone's step with the gain");
+            rampAcross(idx, atten);
         } else if (up) {
             rampTo(atten, RAMP_TICKS);
             pauseForPhone(cutSettleMs());
@@ -533,7 +542,7 @@ final class VolumeEngine {
             am.setStreamVolume(STREAM, idx, 0);
         } catch (SecurityException e) {
             // Do Not Disturb can block changes to some streams
-            Log.w(TAG, "volume change refused: " + e.getMessage());
+            Diag.w("volume change refused: " + e.getMessage());
         }
     }
 
@@ -545,17 +554,15 @@ final class VolumeEngine {
         if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
         releaseEffects();
         if (Prefs.mode(ctx) == Prefs.MODE_GLOBAL) {
-            globalEffect = createGain(0);
+            // One effect on the phone's whole sound output, always on; only its gain changes
+            unwatchPlayback();
+            globalEffect = createGlobalGain();
             updateGlobalStatus();
             // Just after an install or update the sound system may not know the app yet
             // and refuses the effect, so try again a few times
             if (globalEffect == null) {
                 effectStatus = "Starting... waiting for the phone's sound system";
                 retryGlobalEffect(1);
-            }
-            if (canFindApps()) {
-                watchPlayback();
-                scanSoon(0);
             }
         } else {
             unwatchPlayback();
@@ -597,7 +604,7 @@ final class VolumeEngine {
     /** A music app opened a sound session and asked for effects on it. */
     synchronized void addSession(int session) {
         if (session <= 0 || sessionEffects.containsKey(session)) return;
-        if (active && Prefs.mode(ctx) == Prefs.MODE_GLOBAL && canFindApps()) {
+        if (false) {
             // A music app announced its sound before playing: put the cut on now, so it's
             // there from the first note; the next scan confirms it
             if (!foundEffects.containsKey(session)) {
@@ -605,7 +612,7 @@ final class VolumeEngine {
                 if (e != null) {
                     setGain(e, attenuation);
                     foundEffects.put(session, e);
-                    Log.i(TAG, "found announced session " + session);
+                    Diag.i("found announced session " + session);
                 }
             }
             scanSoon(0);
@@ -617,7 +624,7 @@ final class VolumeEngine {
         sessionEffects.put(session, e);
         setGain(e, attenuation);
         effectStatus = "Working for " + sessionEffects.size() + " app sound session(s)";
-        Log.i(TAG, "attached to session " + session);
+        Diag.i("attached to session " + session);
         notifyListeners();
     }
 
@@ -639,12 +646,12 @@ final class VolumeEngine {
                     + " now)";
         } else if (globalEffect == null) {
             effectStatus = "Couldn't attach to the phone's sound output. Try \"Only apps that ask\".";
-        } else if (canFindApps()) {
-            effectStatus = "Working for all apps (" + effectName(globalEffect)
-                    + "), and on each app's own sound while it plays";
+        } else if (otherAppHasGain) {
+            effectStatus = String.format(java.util.Locale.US, "Working for all apps with the "
+                    + "phone's equaliser (lowers by up to %.0f dB). Another app is using the "
+                    + "phone's gain effect; turn its effect off for Fine Volume's full range.", maxCutDb());
         } else {
-            effectStatus = "Working for all apps (" + effectName(globalEffect) + "). If music "
-                    + "still jumps in big steps, do the one-time computer step below.";
+            effectStatus = "Working for all apps (one system-wide gain, always on)";
         }
     }
 
@@ -660,12 +667,12 @@ final class VolumeEngine {
             public void run() {
                 synchronized (VolumeEngine.this) {
                     if (!active || Prefs.mode(ctx) != Prefs.MODE_GLOBAL || globalEffect != null) return;
-                    globalEffect = createGain(0);
+                    globalEffect = createGlobalGain();
                     if (globalEffect == null) {
                         retryGlobalEffect(attempt + 1);
                         return;
                     }
-                    Log.i(TAG, "attached to the sound output on try " + (attempt + 1));
+                    Diag.i("attached to the sound output on try " + (attempt + 1));
                     updateGlobalStatus();
                     setGain(globalEffect, attenuation);
                 }
@@ -767,7 +774,7 @@ final class VolumeEngine {
                 if (foundEffects.containsKey(id)) continue;
                 AudioEffect e = createGain(id);
                 if (e == null) {
-                    Log.w(TAG, "couldn't attach to session " + id);
+                    Diag.w("couldn't attach to session " + id);
                     continue;
                 }
                 boolean isPlaying = playing.contains(id);
@@ -780,9 +787,9 @@ final class VolumeEngine {
                 changed = true;
                 if (isPlaying) {
                     if (allAfter) playingCovered = true;
-                    Log.i(TAG, "found playing session " + id);
+                    Diag.i("found playing session " + id);
                 } else {
-                    Log.i(TAG, "found paused session " + id);
+                    Diag.i("found paused session " + id);
                 }
             }
             // The shared cut is off only while every playing app has its own (or nothing plays
@@ -811,7 +818,7 @@ final class VolumeEngine {
         try {
             p = new ProcessBuilder("/system/bin/dumpsys", "audio").redirectErrorStream(true).start();
         } catch (Exception e) {
-            Log.w(TAG, "couldn't read the audio report: " + e);
+            Diag.w("couldn't read the audio report: " + e);
             return false;
         }
         // Never wait more than a few seconds for the report
@@ -838,7 +845,7 @@ final class VolumeEngine {
             while ((line = r.readLine()) != null) {
                 if (line.contains("Permission Denial") || line.contains("DUMP TIMEOUT")
                         || line.contains("Can't find service")) {
-                    Log.w(TAG, "audio report not usable: " + line.trim());
+                    Diag.w("audio report not usable: " + line.trim());
                     return false;
                 }
                 if (!sawPlayers) {
@@ -867,12 +874,12 @@ final class VolumeEngine {
                 if (!line.contains("usage=USAGE_GAME")) media.add(session);
             }
             if (timedOut.get() || !sawPlayers || !ended) {
-                Log.w(TAG, "audio report incomplete (players list found: " + sawPlayers + ")");
+                Diag.w("audio report incomplete (players list found: " + sawPlayers + ")");
                 return false;
             }
             return true;
         } catch (Exception e) {
-            Log.w(TAG, "couldn't read the audio report: " + e);
+            Diag.w("couldn't read the audio report: " + e);
             return false;
         } finally {
             watchdog.interrupt();
@@ -905,6 +912,8 @@ final class VolumeEngine {
     private static final double RAMP_AMP_STEP = 0.06;
     private static final long RAMP_TICK_MS = 10;
     private static final int RAMP_TICKS = 8;
+    /** Ticks of the glide that carries a change of the phone's step (10 ms each). */
+    private static final int CROSS_TICKS = 6;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
     private static final int DUCK_TICKS = 10;
@@ -912,7 +921,7 @@ final class VolumeEngine {
     /** How much louder than the level the phone's own step may be, cut back by the effect. */
     private static final float SLACK_DB = 10f;
     /** A step change this soon after this app's own is the phone adjusting it. */
-    private static final long ECHO_WINDOW_MS = 1200;
+    private static final long ECHO_WINDOW_MS = 3000;
     private long lastOwnStepAt;
     private boolean reasserted;
 
@@ -946,6 +955,26 @@ final class VolumeEngine {
     /** Number of ticks to move the level from one gain to another smoothly. */
     private static int ticks(float fromDb, float toDb, int maxTicks) {
         return (int) Math.min(maxTicks, Math.ceil(Math.abs(amp(toDb) - amp(fromDb)) / RAMP_AMP_STEP));
+    }
+
+    /** Glides the gain to db and changes the phone's step halfway through the glide. */
+    private synchronized void rampAcross(int idx, float db) {
+        float from = attenuation;
+        int n = Math.max(CROSS_TICKS, ticks(from, db, CROSS_TICKS));
+        if (!onWorker()) {
+            setStockIndex(idx);
+            applyAttenuation(db);
+            return;
+        }
+        double a0 = amp(from);
+        double a1 = amp(db);
+        int mid = n / 2;
+        for (int i = 1; i <= n; i++) {
+            if (i < n) setAllGains(dbOf(a0 + (a1 - a0) * i / n));
+            if (i == mid) setStockIndex(idx);
+            if (i < n) android.os.SystemClock.sleep(RAMP_TICK_MS);
+        }
+        applyAttenuation(db);
     }
 
     /**
@@ -998,14 +1027,15 @@ final class VolumeEngine {
                 && now - lastPressRetry > 2000) {
             // Starting failed earlier; a press is a good moment to try again (at most every 2 s)
             lastPressRetry = now;
-            globalEffect = createGain(0);
+            globalEffect = createGlobalGain();
             if (globalEffect != null) updateGlobalStatus();
         }
         if (globalEffect != null) {
             if (!globalEffect.hasControl()) {
                 // Another app took the effect over; take it back with a new one
+                Diag.w("lost control of the system-wide effect; making a new one");
                 globalEffect.release();
-                globalEffect = createGain(0);
+                globalEffect = createGlobalGain();
             }
             // When playing apps have their own cut, the shared one stays off so the sound
             // isn't lowered twice
@@ -1014,7 +1044,7 @@ final class VolumeEngine {
         for (Map.Entry<Integer, AudioEffect> en : foundEffects.entrySet()) {
             AudioEffect e = en.getValue();
             if (!e.hasControl()) {
-                Log.w(TAG, "another app took the effect on session " + en.getKey() + "; taking it back");
+                Diag.w("another app took the effect on session " + en.getKey() + "; taking it back");
                 e.release();
                 e = createGain(en.getKey());
                 if (e == null) continue;
@@ -1024,6 +1054,59 @@ final class VolumeEngine {
         }
         Iterator<AudioEffect> it = sessionEffects.values().iterator();
         while (it.hasNext()) setGain(it.next(), db);
+    }
+
+    /**
+     * The system-wide effect. A gain effect (DynamicsProcessing) when this app can control
+     * it; when another app already uses that effect on the whole output (an equaliser app,
+     * say), the two would fight over it, so the phone's equaliser is used instead.
+     */
+    private AudioEffect createGlobalGain() {
+        try {
+            DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
+                    false, 0, false, 0, false, 0, false).build();
+            DynamicsProcessing dp = new DynamicsProcessing(PRIORITY, 0, cfg);
+            if (dp.hasControl()) {
+                dp.setInputGainAllChannelsTo(0f);
+                dp.setEnabled(true);
+                otherAppHasGain = false;
+                maxCut = 60f;
+                Diag.i("system-wide gain effect ready");
+                return dp;
+            }
+            Diag.w("another app controls the system-wide gain effect; using the equaliser");
+            dp.release();
+        } catch (Throwable t) {
+            Diag.w("gain effect unavailable on the whole output (" + t.getMessage() + "); using the equaliser");
+        }
+        otherAppHasGain = true;
+        try {
+            Equalizer eq = new Equalizer(PRIORITY, 0);
+            if (!eq.hasControl()) Diag.w("another app also controls the equaliser");
+            eq.setEnabled(true);
+            maxCut = Math.max(3f, -eq.getBandLevelRange()[0] / 100f);
+            Diag.i("system-wide equaliser ready, range " + eq.getBandLevelRange()[0] / 100 + " dB");
+            return eq;
+        } catch (Throwable t) {
+            Diag.w("equaliser unavailable on the whole output: " + t);
+        }
+        return null;
+    }
+
+    /** True when another app holds the gain effect on the whole output. */
+    private volatile boolean otherAppHasGain;
+
+    /** How far the current effect can lower the sound, in dB (a positive number). */
+    float maxCutDb() {
+        return maxCut;
+    }
+
+    private volatile float maxCut = 60f;
+
+    /** How far below the phone's quietest step the quietest level goes, in dB. */
+    float belowFirstStepDb() {
+        return Math.min(BELOW_FIRST_STEP_DB, maxCutDb() - 1f);
     }
 
     private static AudioEffect createGain(int session) {
@@ -1036,14 +1119,14 @@ final class VolumeEngine {
             dp.setEnabled(false);
             return dp;
         } catch (Throwable t) {
-            Log.w(TAG, "DynamicsProcessing unavailable on session " + session + ": " + t);
+            Diag.w("DynamicsProcessing unavailable on session " + session + ": " + t);
         }
         try {
             Equalizer eq = new Equalizer(PRIORITY, session);
             eq.setEnabled(false);
             return eq;
         } catch (Throwable t) {
-            Log.w(TAG, "Equalizer unavailable on session " + session + ": " + t);
+            Diag.w("Equalizer unavailable on session " + session + ": " + t);
         }
         return null;
     }
@@ -1070,7 +1153,7 @@ final class VolumeEngine {
             // full step through for a moment.
             if (!e.getEnabled()) e.setEnabled(true);
         } catch (RuntimeException ex) {
-            Log.w(TAG, "effect change failed: " + ex);
+            Diag.w("effect change failed: " + ex);
         }
     }
 
@@ -1110,6 +1193,8 @@ final class VolumeEngine {
         synchronized (this) {
             b.append("on=").append(Prefs.enabled(ctx)).append(" active=").append(active)
                     .append(" mode=").append(Prefs.mode(ctx) == Prefs.MODE_GLOBAL ? "all apps" : "per app")
+                    .append(" otherAppHasGain=").append(otherAppHasGain)
+                    .append(String.format(java.util.Locale.US, " maxCut=%.1fdB", maxCutDb()))
                     .append(" canFindApps=").append(canFindApps()).append('\n');
             b.append("level=").append(level).append('/').append(total()).append(" perPress=").append(perPress())
                     .append(" expectedStep=").append(expectedIndex).append(" phoneStep=").append(stockIndex())
@@ -1173,8 +1258,7 @@ final class VolumeEngine {
             if (b.length() > 30000) break;
         }
         b.append("-- log --\n");
-        List<String> log = run("logcat", "-d", "-v", "time", "-s", TAG + ":*");
-        for (int i = Math.max(0, log.size() - 150); i < log.size(); i++) b.append(log.get(i)).append('\n');
+        b.append(Diag.recent());
         return b.toString();
     }
 

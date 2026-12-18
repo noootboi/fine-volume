@@ -18,7 +18,7 @@ else
 fi
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" --manifest "$app/AndroidManifest.xml" \
   --java "$work/gen" --min-sdk-version 28 --target-sdk-version 36 \
-  --version-code "$vcode" --version-name "$vname" "${flat[@]}"
+  --version-code "$vcode" --version-name "$vname" --replace-version "${flat[@]}"
 libs=()
 if [ -d "$app/libs" ]; then libs=($(find "$app/libs" -name '*.jar' | sort)); fi
 cp="$jar"; for l in "${libs[@]}"; do cp="$cp:$l"; done

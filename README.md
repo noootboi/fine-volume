@@ -12,9 +12,16 @@ levels between them, like Samsung's Sound Assistant:
 - **Steps:** choose how many steps there are from silent to full volume (10 to 300,
   105 by default) and how many each button press moves (1 to 20, 5 by default). Every
   press changes the loudness by the same amount, up or down, across the whole range.
-- **How:** for each level it sets your phone's own step at or just above it, then lowers the
-  sound by the difference with an audio effect, eased in over a few milliseconds so it
-  doesn't click. The effect stays on while Fine Volume is on.
+- **How:** one gain effect sits on your phone's whole sound output. It stays on all the time
+  and only its amount changes. For each level Fine Volume sets your phone's own step at or
+  just above it and lowers the sound by the difference. When the phone's step has to move,
+  the gain glides at the same moment, so the two changes cancel out and the sound moves
+  smoothly by one step.
+- **Alongside other sound apps:** if another equaliser or volume app already uses the
+  phone's gain effect, Fine Volume uses the phone's equaliser instead (it can lower the sound
+  by about 15 dB) and says so on its screen.
+- **One press, one step:** a bouncing button or a slightly long press moves one step.
+  Holding a button for more than half a second moves several.
 - **Quieter than the quietest step:** the lowest levels go below your phone's lowest step,
   down to about 18 dB quieter.
 - **Never louder** than your phone's maximum.
@@ -48,34 +55,6 @@ adb shell settings put secure accessibility_enabled 1
 ```
 
 (That replaces any other accessibility services you have on; add them with `:` between.)
-
-## If the music still jumps in big steps
-
-Some phones, Motorola's included, play music on an output that the shared effect doesn't
-reach, so you only hear the stock steps. A one-time permission fixes that: it lets Fine
-Volume see which apps are playing and lower each app's own sound directly, like an
-equaliser app.
-
-**With Shizuku (no computer):** install [Shizuku](https://shizuku.rikka.app/), start it
-(Wireless debugging in Developer options), then open Fine Volume and tap **Turn on with
-Shizuku** and allow it. You can stop Shizuku afterwards; the permission stays.
-
-**With a computer instead:** turn on USB debugging, connect the phone to a computer with ADB,
-and run
-
-```
-adb shell pm grant com.finevolume android.permission.DUMP
-```
-
-The permission stays after restarts and updates. The app still has no internet access. The
-status line then reads "Working on each playing app's sound" while music plays.
-
-## Something not right?
-
-Play some music, open Fine Volume and tap **Copy report** near the bottom. It copies what the
-app sees on your phone (its settings, your phone's volume steps, which sound it's lowering,
-where that sound goes, and its own recent log) so you can paste it to whoever is helping
-you. It has no personal data, and nothing is sent anywhere by the app.
 
 ## If it makes no difference
 
