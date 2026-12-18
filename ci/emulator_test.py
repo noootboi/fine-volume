@@ -541,7 +541,9 @@ def main():
             time.sleep(2.5)
             after = last_level()
             lines = logcat_since(mark)
-            echo["seen_as_nudge"] = any("phone moved the step" in l for l in lines)
+            # Either path counts: the nudge can land before or after the app reads the step back
+            echo["seen_as_nudge"] = any(("phone moved the step" in l or "phone set step" in l)
+                                        for l in lines)
             echo["seen_as_outside_change"] = any("outside change" in l for l in lines)
             if after:
                 echo.update({"level_after": after[0], "step_after": after[2],
