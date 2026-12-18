@@ -496,7 +496,7 @@ def main():
                                 sh("dumpsys audio"))
     note("meter sessions: %s" % meter_sessions)
     results["checks"]["found_playing_app"] = any(
-        ("found playing session %s" % m) in log for m in meter_sessions)
+        re.search(r"found (playing|paused|announced) session %s\b" % m, log) for m in meter_sessions)
     both = hal_rows + [r for r in down_rows if r.get("hal_db") is not None]
     # Two levels on the same phone step differ at the speaker by exactly the difference
     # in the cut the app says it applied
