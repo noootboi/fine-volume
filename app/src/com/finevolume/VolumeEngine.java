@@ -919,6 +919,8 @@ final class VolumeEngine {
     private static final int CROSS_TICKS = 10;
     /** Ticks the phone takes to apply a lower step, while the gain waits for it. */
     private static final int DOWN_LAND_TICKS = 2;
+    /** Going up with the loudness or equaliser effect: ticks the gain leads the step by. */
+    private static final int UP_LEAD_TICKS = 2;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
     private static final int DUCK_TICKS = 10;
@@ -987,6 +989,12 @@ final class VolumeEngine {
         for (int i = 1; i <= n; i++) {
             double o = from + (to - from) * i / n;
             if (!stepped && (i == n || (up ? o >= 1.0 - 1e-6 : o <= r + 1e-6))) {
+                if (up && !(globalEffect instanceof DynamicsProcessing)) {
+                    // The other effects take a moment longer to apply a new gain: lower it
+                    // first, so the higher step can only land after it, never before
+                    setAllGains(dbOf(Math.min(1.0, o / r)));
+                    android.os.SystemClock.sleep(RAMP_TICK_MS * UP_LEAD_TICKS);
+                }
                 setStockIndex(idx);
                 stepped = true;
             }
