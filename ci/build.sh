@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds an APK with the Android SDK's own tools (no Gradle, no downloads).
+# Builds an APK with the Android SDK's own tools (no Gradle, no downloads; jars in APP_DIR/libs are included).
 # Usage: ci/build.sh APP_DIR OUT.apk VERSION_CODE VERSION_NAME KEYSTORE STOREPASS ALIAS
 # APP_DIR holds AndroidManifest.xml, src/ and optionally res/.
 set -euo pipefail
@@ -19,9 +19,13 @@ fi
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" --manifest "$app/AndroidManifest.xml" \
   --java "$work/gen" --min-sdk-version 28 --target-sdk-version 36 \
   --version-code "$vcode" --version-name "$vname" "${flat[@]}"
-javac -Xlint:deprecation --release 8 -classpath "$jar" -d "$work/classes" \
+libs=()
+if [ -d "$app/libs" ]; then libs=($(find "$app/libs" -name '*.jar' | sort)); fi
+cp="$jar"; for l in "${libs[@]}"; do cp="$cp:$l"; done
+javac -Xlint:deprecation --release 8 -classpath "$cp" -d "$work/classes" \
   $(find "$work/gen" "$app/src" -name '*.java')
-"$bt/d8" --release --min-api 28 --lib "$jar" --output "$work" $(find "$work/classes" -name '*.class')
+"$bt/d8" --release --min-api 28 --lib "$jar" --output "$work" \
+  $(find "$work/classes" -name '*.class') "${libs[@]}"
 (cd "$work" && zip -q base.apk classes.dex)
 "$bt/zipalign" -f -p 4 "$work/base.apk" "$work/aligned.apk"
 "$bt/apksigner" sign --ks "$ks" --ks-pass "pass:$pass" --ks-key-alias "$alias" --out "$out" "$work/aligned.apk"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs Fine Volume on an emulator and checks each fine step with a loudness meter.
 
-Usage: emulator_test.py OUT_DIR fine-volume.apk meter.apk
+Usage: emulator_test.py OUT_DIR fine-volume.apk meter.apk [shizuku.apk]
 
 The meter app plays a steady tone in the foreground (like a music app) and logs the
 loudness of the phone's whole sound output. Fine Volume stays in the background, as it
@@ -19,6 +19,8 @@ import time
 OUT = sys.argv[1]
 APK = sys.argv[2]
 METER = sys.argv[3]
+SHIZUKU = sys.argv[4] if len(sys.argv) > 4 and os.path.isfile(sys.argv[4]) else None
+SHIZUKU_PKG = "moe.shizuku.privileged.api"
 PKG = "com.finevolume"
 METER_PKG = "com.finevolume.meter"
 os.makedirs(OUT, exist_ok=True)
@@ -155,6 +157,95 @@ def phone_music_index():
     return None
 
 
+def ui_dump():
+    sh("uiautomator dump /sdcard/ui.xml")
+    return sh("cat /sdcard/ui.xml")
+
+
+def tap_text(pattern, scrolls=6):
+    """Finds a view whose text matches pattern (scrolling down if needed) and taps it."""
+    ui = ui_dump()
+    for i in range(scrolls + 1):
+        m = re.search(r'text="(' + pattern + r')"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui, re.I)
+        if m:
+            x = (int(m.group(2)) + int(m.group(4))) // 2
+            y = (int(m.group(3)) + int(m.group(5))) // 2
+            sh("input tap %d %d" % (x, y))
+            return m.group(1)
+        if i < scrolls:
+            sh("input swipe 500 1600 500 700 300")
+            time.sleep(1)
+            ui = ui_dump()
+    return None
+
+
+def dump_granted():
+    return "android.permission.DUMP: granted=true" in sh("dumpsys package %s" % PKG)
+
+
+def shizuku_server_up():
+    return "shizuku_server" in sh("ps -A -o NAME")
+
+
+def shizuku_test():
+    """Gives Fine Volume the DUMP permission with its Shizuku button, as the phone would."""
+    if not SHIZUKU:
+        note("Shizuku app not downloaded; Shizuku test skipped")
+        return None
+    note("Shizuku install: " + adb("install", "-r", "-g", SHIZUKU, timeout=300).strip())
+    sh("pm revoke %s android.permission.DUMP" % PKG)
+    note("DUMP before Shizuku: %s" % dump_granted())
+    # Start Shizuku the way its own "Start via ADB" command does
+    sh("monkey -p %s -c android.intent.category.LAUNCHER 1" % SHIZUKU_PKG)
+    time.sleep(6)
+    screenshot("s1-shizuku-app.png")
+    apk_dir = os.path.dirname(sh("pm path %s" % SHIZUKU_PKG).strip().splitlines()[0].replace("package:", ""))
+    starters = [l.strip() for l in sh("ls %s/lib/*/libshizuku.so 2>/dev/null" % apk_dir).splitlines() if l.strip()]
+    starters.append("sh /storage/emulated/0/Android/data/%s/start.sh" % SHIZUKU_PKG)
+    out = ""
+    for cmd in starters:
+        try:
+            # The starter forks the server; send its output to a file so adb doesn't wait on it
+            sh("%s </dev/null >/data/local/tmp/shizuku-start.log 2>&1" % cmd, timeout=60)
+        except subprocess.TimeoutExpired:
+            out += "(timed out)\n"
+        out += "$ %s\n%s\n" % (cmd, sh("cat /data/local/tmp/shizuku-start.log"))
+        time.sleep(3)
+        if shizuku_server_up():
+            break
+    save("shizuku-start.txt", out)
+    up = shizuku_server_up()
+    note("Shizuku server running: %s" % up)
+    if not up:
+        return False
+    sh("am force-stop %s" % SHIZUKU_PKG)
+    sh("am start -W -n %s/.MainActivity" % PKG)
+    time.sleep(3)
+    tapped = tap_text("Turn on with Shizuku")
+    note("Shizuku button tapped: %s" % bool(tapped))
+    time.sleep(4)
+    screenshot("s2-shizuku-ask.png")
+    allow = None
+    for _ in range(3):
+        allow = tap_text("Allow all the time|ALLOW ALL THE TIME|Allow|ALLOW", scrolls=0)
+        if allow:
+            break
+        time.sleep(2)
+    note("Shizuku permission answer tapped: %s" % allow)
+    granted = False
+    for _ in range(10):
+        time.sleep(1)
+        granted = dump_granted()
+        if granted:
+            break
+    time.sleep(2)
+    screenshot("s3-shizuku-done.png")
+    save("ui-shizuku.xml", ui_dump())
+    msg = re.findall(r'text="((?:Done\.|Shizuku)[^"]*)"', ui_dump())
+    note("Fine Volume says: %s" % msg)
+    return granted
+
+
 def main():
     adb("wait-for-device")
     sh("settings put global package_verifier_enable 0")
@@ -164,7 +255,15 @@ def main():
     adb("install", "-r", "-g", METER, check=True)
     sh("pm grant %s android.permission.RECORD_AUDIO" % METER_PKG)
     sh("pm grant %s android.permission.POST_NOTIFICATIONS" % PKG)
-    # The optional one-time computer step: lets the app find each playing app's sound session
+    # The one-time permission that lets the app find each playing app's sound session,
+    # first through the app's own Shizuku button, then (whatever happened) with pm grant
+    try:
+        results["checks"]["shizuku_grants_dump"] = shizuku_test()
+    except Exception as e:
+        note("Shizuku test stopped: %r" % (e,))
+        results["checks"]["shizuku_grants_dump"] = False
+    results["checks"]["no_crash_after_shizuku"] = PKG not in adb("logcat", "-d", "-b", "crash")
+    sh("input keyevent KEYCODE_HOME")
     note("DUMP grant: " + (sh("pm grant %s android.permission.DUMP 2>&1" % PKG).strip() or "ok"))
     perms = sh("dumpsys package %s | grep -i permission" % PKG)
     save("permissions.txt", perms)

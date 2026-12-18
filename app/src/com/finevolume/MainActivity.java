@@ -45,6 +45,10 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
     private RadioButton modePerApp;
     private TextView effectText;
     private TextView computerStep;
+    private TextView findAppsHelp;
+    private Button shizukuButton;
+    private TextView shizukuText;
+    private ShizukuGrant shizuku;
     private Button notifyButton;
     private boolean updating;
 
@@ -68,6 +72,34 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
     protected void onPause() {
         engine.removeListener(this);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (shizuku != null) shizuku.cancel();
+        super.onDestroy();
+    }
+
+    private void grantWithShizuku() {
+        if (shizuku != null) shizuku.cancel();
+        shizukuButton.setEnabled(false);
+        shizukuText.setVisibility(View.VISIBLE);
+        shizukuText.setText("Asking Shizuku...");
+        shizuku = new ShizukuGrant(getPackageName(), new ShizukuGrant.Callback() {
+            @Override
+            public void onResult(boolean granted, String message) {
+                shizuku = null;
+                if (isDestroyed()) return;
+                shizukuButton.setEnabled(true);
+                boolean ok = granted && engine.canFindApps();
+                if (granted && !ok) message = "Shizuku ran the command, but the permission "
+                        + "still isn't on. Try again, or use the computer step.";
+                shizukuText.setText(message);
+                if (ok && VolumeService.isRunning()) engine.startAsync();
+                refresh();
+            }
+        });
+        shizuku.start();
     }
 
     @Override
@@ -277,11 +309,22 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
             }
         });
         effectText = text(col, "", 14, false);
-        computerStep = text(col, "One-time computer step, if music still jumps in big steps: "
-                + "connect the phone to a computer with ADB (USB debugging on) and run\n\n"
+        findAppsHelp = text(col, "If music still jumps in big steps: let Fine Volume find "
+                + "playing apps and lower each one's sound directly. This needs a one-time "
+                + "permission. If you use the Shizuku app, start it and tap the button below.",
+                14, false);
+        shizukuButton = button(col, "Turn on with Shizuku", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                grantWithShizuku();
+            }
+        });
+        shizukuText = text(col, "", 14, false);
+        shizukuText.setVisibility(View.GONE);
+        computerStep = text(col, "Without Shizuku, do it once from a computer with ADB "
+                + "(USB debugging on):\n\n"
                 + "adb shell pm grant com.finevolume android.permission.DUMP\n\n"
-                + "Then Fine Volume can see which apps are playing and lower each one's sound "
-                + "directly. It still never goes online.", 14, false);
+                + "Either way, Fine Volume still never goes online.", 14, false);
         computerStep.setTextIsSelectable(true);
 
         notifyButton = button(col, "Allow the status notification", new View.OnClickListener() {
@@ -352,7 +395,10 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         modeGlobal.setChecked(!perApp);
         modePerApp.setChecked(perApp);
         effectText.setText("Sound effect: " + engine.effectStatus());
-        computerStep.setVisibility(!perApp && !engine.canFindApps() ? View.VISIBLE : View.GONE);
+        int find = !perApp && !engine.canFindApps() ? View.VISIBLE : View.GONE;
+        findAppsHelp.setVisibility(find);
+        shizukuButton.setVisibility(find);
+        computerStep.setVisibility(find);
 
         boolean needNotify = Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)

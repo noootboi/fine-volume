@@ -140,8 +140,17 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           sleep 20
 
+      - name: Download the Shizuku app for the Shizuku button test
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R RikkaApps/Shizuku --pattern '*.apk' --dir shizuku
+          gh release view -R RikkaApps/Shizuku --json tagName --jq .tagName
+          sha256sum shizuku/*.apk
+
       - name: Test Fine Volume on the emulator
-        run: python3 -I ci/emulator_test.py test-results "$(ls apks/fine-volume-*.apk)" apks/meter.apk
+        run: python3 -I ci/emulator_test.py test-results "$(ls apks/fine-volume-*.apk)" apks/meter.apk "$(ls shizuku/*.apk 2>/dev/null | head -1)"
 
       - name: Check the results
         run: python3 -I ci/check_results.py test-results/results.json
