@@ -9,13 +9,14 @@ Android can't change how many volume steps a phone has without root (the step co
 read-only system property). So Fine Volume keeps your phone's own steps and adds quieter
 levels between them, like Samsung's Sound Assistant:
 
-- **Steps:** choose to split each of your phone's steps into 1 to 20. With 15 stock steps
-  and a split of 4 you get 60 steps; a split of 10 gives 150.
-- **How:** for each level it sets your phone's own step just above it, then lowers the sound
-  by the difference with an audio effect, eased in over a few milliseconds so it doesn't click.
-  The effect stays on while Fine Volume is on (at 0 dB on a stock step).
-- **Quieter than the quietest step:** the first few levels go below your phone's lowest
-  step, down to about 18 dB quieter.
+- **Steps:** choose how many steps there are from silent to full volume (10 to 300,
+  105 by default) and how many each button press moves (1 to 20, 5 by default). Every
+  press changes the loudness by the same amount, up or down, across the whole range.
+- **How:** for each level it sets your phone's own step at or just above it, then lowers the
+  sound by the difference with an audio effect, eased in over a few milliseconds so it
+  doesn't click. The effect stays on while Fine Volume is on.
+- **Quieter than the quietest step:** the lowest levels go below your phone's lowest step,
+  down to about 18 dB quieter.
 - **Never louder** than your phone's maximum.
 - **Volume buttons:** with "Fine Volume buttons" turned on in Accessibility, each press moves
   one fine step and shows a small panel at the side of the screen. Drag the panel's bar, or
@@ -68,6 +69,13 @@ adb shell pm grant com.finevolume android.permission.DUMP
 
 The permission stays after restarts and updates. The app still has no internet access. The
 status line then reads "Working on each playing app's sound" while music plays.
+
+## Something not right?
+
+Play some music, open Fine Volume and tap **Copy report** near the bottom. It copies what the
+app sees on your phone (its settings, your phone's volume steps, which sound it's lowering,
+where that sound goes, and its own recent log) so you can paste it to whoever is helping
+you. It has no personal data, and nothing is sent anywhere by the app.
 
 ## If it makes no difference
 

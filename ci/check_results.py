@@ -9,6 +9,7 @@ REQUIRED = [
     "no_crash", "no_crash_after_shizuku", "keys_reach_app", "no_press_leaks", "found_playing_app", "cut_matches_target",
     "each_step_quieter_going_down", "same_loudness_up_and_down", "no_jump_during_a_press",
     "no_jump_on_quick_presses", "keeps_level_when_phone_nudges_step", "follows_outside_change",
+    "even_steps_going_up", "even_steps_going_down", "each_press_moves_chosen_steps", "report_copies",
 ]
 r = json.load(open(sys.argv[1]))
 checks = r.get("checks", {})

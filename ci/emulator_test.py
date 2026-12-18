@@ -64,7 +64,7 @@ def logcat_len():
     return len(adb("logcat", "-d", "-v", "time", "-s", "FineVolume:I", "FVMeter:I", "AndroidRuntime:E").splitlines())
 
 
-LEVEL_RE = re.compile(r"level=(\d+)/(\d+) step=(\d+) cut=(-?[\d.]+)dB phoneStep=(\d+) split=(\d+) max=(\d+)")
+LEVEL_RE = re.compile(r"level=(\d+)/(\d+) step=(\d+) cut=(-?[\d.]+)dB phoneStep=(\d+) per=(\d+) max=(\d+)")
 RMS_RE = re.compile(r"rms=(-?\d+) peak=(-?\d+) status=(-?\d+)")
 
 
@@ -383,44 +383,40 @@ def main():
         return [l for l in out.splitlines() if "dispatchVolumeKeyEvent" in l and "ACTION_DOWN" in l]
     media_mark = len(media_key_lines())
     first = walk("low", 1)
-    split = last_level()[5]
+    per = last_level()[5]
+    total = last_level()[1]
     stock_max = last_level()[6]
-    note("stock max %s, split %s, total %s" % (stock_max, split, first[0]["total"]))
-    rows = first + walk("low", 3 * split + 1)
+    note("stock max %s, per press %s, total %s" % (stock_max, per, total))
+    presses_all = (total + per - 1) // per
+    # Every press from silent to full volume, then every press back down
+    rows = first + walk("up", presses_all - 1)
+    time.sleep(1)
+    down_rows = walk("down", presses_all, down=True)
 
-    # Further up the range too
-    down_rows = []
-    if True:
-        target = (stock_max // 2) * split
-        cur = rows[-1]["level"]
-        key("KEYCODE_VOLUME_UP", target - cur - 1)
-        time.sleep(1.5)
-        rows += walk("mid", 2 * split + 1)
-        # And back down over the same levels
-        down_rows = walk("down", 2 * split + 1, down=True)
-
-        # Quick presses, as when a button is held: the sound must never jump past where
-        # it starts and ends
-        start = hal_power()
-        t0 = time.time()
-        key("KEYCODE_VOLUME_UP", split + 2)
-        time.sleep(1.5)
-        end = hal_power()
-        burst_up = hal_history(int((time.time() - t0) / 0.05) + 4)
-        t0 = time.time()
-        key("KEYCODE_VOLUME_DOWN", split + 2)
-        time.sleep(1.5)
-        end2 = hal_power()
-        burst_down = hal_history(int((time.time() - t0) / 0.05) + 4)
-        over = []
-        if burst_up and start is not None and end is not None:
-            over.append(round(max(burst_up) - max(start, end), 2))
-        if burst_down and end is not None and end2 is not None:
-            over.append(round(max(burst_down) - max(end, end2), 2))
-        results["quick_presses_peak_over_db"] = over
-        note("quick presses: start %s, after up %s, after down %s, peak over ends %s"
-             % (start, end, end2, over))
-        results["checks"]["no_jump_on_quick_presses"] = len(over) == 2 and max(over) <= 1.0
+    # Quick presses, as when a button is held: the sound must never jump past where
+    # it starts and ends
+    key("KEYCODE_VOLUME_UP", presses_all // 2)
+    time.sleep(2)
+    start = hal_power()
+    t0 = time.time()
+    key("KEYCODE_VOLUME_UP", 3)
+    time.sleep(1.5)
+    end = hal_power()
+    burst_up = hal_history(int((time.time() - t0) / 0.05) + 4)
+    t0 = time.time()
+    key("KEYCODE_VOLUME_DOWN", 3)
+    time.sleep(1.5)
+    end2 = hal_power()
+    burst_down = hal_history(int((time.time() - t0) / 0.05) + 4)
+    over = []
+    if burst_up and start is not None and end is not None:
+        over.append(round(max(burst_up) - max(start, end), 2))
+    if burst_down and end is not None and end2 is not None:
+        over.append(round(max(burst_down) - max(end, end2), 2))
+    results["quick_presses_peak_over_db"] = over
+    note("quick presses: start %s, after up %s, after down %s, peak over ends %s"
+         % (start, end, end2, over))
+    results["checks"]["no_jump_on_quick_presses"] = len(over) == 2 and max(over) <= 1.0
 
     # The panel, shown right after a press
     key("KEYCODE_VOLUME_UP")
@@ -436,9 +432,12 @@ def main():
     # Going down is as fine as going up: every press down is quieter
     dh = [r for r in down_rows if r.get("hal_db") is not None]
     falls = [round(a["hal_db"] - b["hal_db"], 2) for a, b in zip(dh, dh[1:])
-             if b["level"] == a["level"] - 1]
+             if b["level"] == a["level"] - per and b["level"] > 0]
     results["falls_db"] = falls
     results["checks"]["each_step_quieter_going_down"] = bool(falls) and min(falls) >= 0.2
+    # Every press down changes the sound by the same amount
+    results["checks"]["even_steps_going_down"] = (
+        len(falls) >= presses_all - 3 and max(falls) - min(falls) <= 1.0)
     # The same level sounds the same whichever way it was reached
     up_at = {r["level"]: r["hal_db"] for r in rows if r.get("hal_db") is not None}
     diffs = [round(r["hal_db"] - up_at[r["level"]], 2) for r in dh if r["level"] in up_at]
@@ -452,7 +451,7 @@ def main():
     # Where the phone's own step changed, the sound faded down around it (the fix for the
     # clicks); count how often the step changed
     seq = rows + down_rows
-    changes = [b for a, b in zip(seq, seq[1:]) if b["step"] != a["step"] and abs(b["level"] - a["level"]) == 1]
+    changes = [b for a, b in zip(seq, seq[1:]) if b["step"] != a["step"] and abs(b["level"] - a["level"]) == per]
     results["step_changes"] = len(changes)
     results["step_change_dips_db"] = [b.get("dip_db") for b in changes]
     results["checks"]["fades_around_step_changes"] = bool(changes) and all(
@@ -470,11 +469,20 @@ def main():
     results["checks"]["speaker_meter_works"] = len(hal_rows) >= len(rows) - 1
     rises = []
     for a, b in zip(hal_rows, hal_rows[1:]):
-        if b["level"] == a["level"] + 1:
+        if b["level"] == a["level"] + per and a["level"] > 0:
             rises.append(round(b["hal_db"] - a["hal_db"], 2))
     results["rises_db"] = rises
     # Every press up is audibly louder at the speaker, in-between levels included
     results["checks"]["each_step_louder"] = bool(rises) and min(rises) >= 0.3
+    # ... and by the same amount every time
+    results["checks"]["even_steps_going_up"] = (
+        len(rises) >= presses_all - 3 and max(rises) - min(rises) <= 1.0)
+    # Each press moves exactly the chosen number of steps
+    moves = [b["level"] - a["level"] for a, b in zip(rows, rows[1:])]
+    moves += [a["level"] - b["level"] for a, b in zip(down_rows, down_rows[1:])]
+    results["level_moves"] = moves
+    results["checks"]["each_press_moves_chosen_steps"] = bool(moves) and all(
+        m == per or (m < per and (r["level"] in (0, total))) for m, r in zip(moves, (rows[1:] + down_rows[1:])))
     results["checks"]["steps_set"] = all(
         r["step"] == r["phone_step_logged"] for r in rows)
     in_between = [r for r in rows if r["cut_db"] < -0.05]
@@ -490,11 +498,18 @@ def main():
     results["checks"]["found_playing_app"] = any(
         ("found playing session %s" % m) in log for m in meter_sessions)
     both = hal_rows + [r for r in down_rows if r.get("hal_db") is not None]
-    full = {r["step"]: r["hal_db"] for r in both if abs(r["cut_db"]) < 0.05}
+    # Two levels on the same phone step differ at the speaker by exactly the difference
+    # in the cut the app says it applied
     errors = []
+    by_step = {}
     for r in both:
-        if r["cut_db"] < -0.5 and r["step"] in full and r["level"] > 3:
-            errors.append(round((r["hal_db"] - full[r["step"]]) - r["cut_db"], 2))
+        if r["level"] > 0:
+            by_step.setdefault(r["step"], []).append(r)
+    for st, rs in by_step.items():
+        ref = max(rs, key=lambda r: r["cut_db"])
+        for r in rs:
+            if r is not ref and abs(r["cut_db"] - ref["cut_db"]) > 0.5:
+                errors.append(round((r["hal_db"] - ref["hal_db"]) - (r["cut_db"] - ref["cut_db"]), 2))
     results["cut_errors_db"] = errors
     note("measured minus intended cut, dB: %s" % errors)
     results["checks"]["cut_matches_target"] = bool(errors) and max(abs(e) for e in errors) <= 1.5
@@ -509,39 +524,28 @@ def main():
 
     # The phone nudges the step right after the app moved it (Bluetooth headphones
     # reporting their volume back): the fine level must stay, not jump to a stock step.
-    # Presses up to just past the current step, then nudges the phone's step one higher
-    # straight after the app's own change lands.
+    # Presses up one at a time until the app moves the phone's step, then nudges it one
+    # higher straight away.
     time.sleep(2)
-    start_lv = last_level()
     echo = {}
-    if start_lv:
-        lvl0, step0, sp = start_lv[0], start_lv[2], split
-        presses = max(1, step0 * sp + 1 - lvl0)
+    step0 = phone_music_index()
+    for i in range(12):
+        before = last_level()
         mark = logcat_len()
-        key("KEYCODE_VOLUME_UP", presses)
-        # Wait for the app's step change (its fade takes about a third of a second)
-        t_end = time.time() + 3
-        changed_at = None
-        while time.time() < t_end:
-            if any("fading through a change" in l or "level=" in l for l in logcat_since(mark)[-5:]):
-                cur = phone_music_index()
-                if cur is not None and cur != step0:
-                    changed_at = time.time()
-                    break
-            time.sleep(0.05)
-        if changed_at:
-            cur = phone_music_index()
-            target = cur + 1 if cur < 15 else cur - 1
-            echo = {"presses": presses, "step_set_by_app": cur, "echo_step": target}
+        key("KEYCODE_VOLUME_UP")
+        time.sleep(0.35)
+        cur = phone_music_index()
+        if cur is not None and step0 is not None and cur != step0:
+            t0 = time.time()
+            target = cur + 1 if cur < stock_max else cur - 1
+            lvl_now = before[0] + per if before else None
+            echo = {"presses": i + 1, "step_set_by_app": cur, "echo_step": target,
+                    "level_before_echo": lvl_now}
             echo["phone_took_echo"] = set_phone_step(target)
-            echo["echo_after_s"] = round(time.time() - changed_at, 2)
-            time.sleep(0.6)
-            mid = last_level()
-            echo["level_before_echo"] = lvl0 + presses
-            time.sleep(2.5)
+            echo["echo_after_s"] = round(time.time() - t0 + 0.35, 2)
+            time.sleep(3)
             after = last_level()
             lines = logcat_since(mark)
-            # Either path counts: the nudge can land before or after the app reads the step back
             echo["seen_as_nudge"] = any(("phone moved the step" in l or "phone set step" in l)
                                         for l in lines)
             echo["seen_as_outside_change"] = any("outside change" in l for l in lines)
@@ -551,7 +555,9 @@ def main():
             if echo["phone_took_echo"] and after:
                 results["checks"]["keeps_level_when_phone_nudges_step"] = (
                     echo["seen_as_nudge"] and not echo["seen_as_outside_change"]
-                    and after[0] == lvl0 + presses and echo["phone_step_after"] == target)
+                    and after[0] == lvl_now and echo["phone_step_after"] == target)
+            break
+        step0 = cur
     results["echo"] = echo
     note("phone nudges the step after a press: %s" % echo)
 
@@ -563,6 +569,18 @@ def main():
     followed = any(("outside change to step %d" % phone_music_index()) in l for l in logcat_since(mark))
     note("outside change to step 3 or 5 took: %s, followed: %s" % (took, followed))
     results["checks"]["follows_outside_change"] = followed
+
+    # The report the user can copy from the app, made while music plays
+    sh("am start -W -n %s/.MainActivity" % PKG)
+    time.sleep(3)
+    mark = logcat_len()
+    report_tapped = tap_text("Copy report", scrolls=10)
+    time.sleep(8)
+    copied = [l for l in logcat_since(mark) if "report copied" in l]
+    note("report button tapped: %s, %s" % (report_tapped, copied[-1:] ))
+    m = re.search(r"report copied, (\d+) characters", copied[-1]) if copied else None
+    results["checks"]["report_copies"] = bool(m) and int(m.group(1)) > 500
+    screenshot("4-report.png")
 
     # Per-app mode: switch it in the app, then the meter asks for effects on its session
     sh("am start -W -n %s/.MainActivity" % PKG)
@@ -591,14 +609,11 @@ def main():
         sh("am start -W -n %s/.MeterActivity" % METER_PKG)
         time.sleep(4)
         cur = last_level()
-        if cur and split:
-            # Go to a stock step boundary, then walk one stock step of fine levels
-            key("KEYCODE_VOLUME_DOWN", cur[0] % split)
-            time.sleep(1)
-            per_rows = walk("per-app", split + 1)
+        if cur:
+            per_rows = walk("per-app", 5)
     results["per_app_rows"] = per_rows
     pr = [r for r in per_rows if r.get("hal_db") is not None]
-    per_rises = [round(b["hal_db"] - a["hal_db"], 2) for a, b in zip(pr, pr[1:]) if b["level"] == a["level"] + 1]
+    per_rises = [round(b["hal_db"] - a["hal_db"], 2) for a, b in zip(pr, pr[1:]) if b["level"] == a["level"] + per]
     results["per_app_rises_db"] = per_rises
     results["checks"]["per_app_each_step_louder"] = bool(per_rises) and min(per_rises) >= 0.3
 

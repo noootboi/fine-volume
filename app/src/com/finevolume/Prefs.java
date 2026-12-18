@@ -8,9 +8,12 @@ final class Prefs {
     static final int MODE_GLOBAL = 0;
     static final int MODE_PER_APP = 1;
 
-    static final int MIN_SPLIT = 1;
-    static final int MAX_SPLIT = 20;
-    static final int DEFAULT_SPLIT = 4;
+    static final int MIN_TOTAL = 10;
+    static final int MAX_TOTAL = 300;
+    static final int DEFAULT_TOTAL = 105;
+    static final int MIN_PER_PRESS = 1;
+    static final int MAX_PER_PRESS = 20;
+    static final int DEFAULT_PER_PRESS = 5;
 
     private Prefs() {}
 
@@ -26,14 +29,33 @@ final class Prefs {
         of(c).edit().putBoolean("enabled", on).apply();
     }
 
-    /** How many fine steps each of the phone's own media steps is split into. */
-    static int split(Context c) {
-        int s = of(c).getInt("split", DEFAULT_SPLIT);
-        return Math.max(MIN_SPLIT, Math.min(MAX_SPLIT, s));
+    /** How many levels there are from silent to full volume. */
+    static int totalSteps(Context c) {
+        int t = of(c).getInt("total", DEFAULT_TOTAL);
+        return Math.max(MIN_TOTAL, Math.min(MAX_TOTAL, t));
     }
 
-    static void setSplit(Context c, int split) {
-        of(c).edit().putInt("split", split).apply();
+    /** How many levels one press of a volume button moves. */
+    static int perPress(Context c) {
+        int k = of(c).getInt("per_press", DEFAULT_PER_PRESS);
+        return Math.max(MIN_PER_PRESS, Math.min(Math.min(MAX_PER_PRESS, totalSteps(c)), k));
+    }
+
+    static void setSteps(Context c, int total, int perPress) {
+        SharedPreferences.Editor e = of(c).edit();
+        e.putInt("total", Math.max(MIN_TOTAL, Math.min(MAX_TOTAL, total)));
+        e.putInt("per_press", Math.max(MIN_PER_PRESS, Math.min(MAX_PER_PRESS, perPress)));
+        // Settings from before, when each stock step was split into parts, no longer apply
+        if (of(c).contains("split")) {
+            e.remove("split");
+            e.remove("level");
+        }
+        e.commit();
+    }
+
+    /** Clears a level saved on the old scale (stock steps split into parts), once. */
+    static void forgetOldScale(Context c) {
+        if (of(c).contains("split")) of(c).edit().remove("split").remove("level").commit();
     }
 
     static int level(Context c) {

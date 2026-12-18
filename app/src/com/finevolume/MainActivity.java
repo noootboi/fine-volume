@@ -33,6 +33,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
     private Switch onSwitch;
     private TextView stepsText;
     private SeekBar stepsBar;
+    private SeekBar perPressBar;
     private TextView volumeText;
     private SeekBar volumeBar;
     private Button toneButton;
@@ -182,13 +183,39 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         // Steps
         text(col, "Number of steps", 18, true);
         stepsText = text(col, "", 15, false);
+        text(col, "Steps from silent to full volume", 14, false);
         stepsBar = new SeekBar(this);
-        stepsBar.setMax(Prefs.MAX_SPLIT - Prefs.MIN_SPLIT);
+        // 10 to 300, in fives
+        stepsBar.setMax((Prefs.MAX_TOTAL - Prefs.MIN_TOTAL) / 5);
         col.addView(stepsBar);
         stepsBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                if (user && !updating) engine.changeSplitAsync(p + Prefs.MIN_SPLIT);
+                if (user && !updating) {
+                    engine.changeStepsAsync(Prefs.MIN_TOTAL + 5 * p, engine.perPress());
+                    showSteps(Prefs.MIN_TOTAL + 5 * p, engine.perPress());
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) {
+            }
+        });
+        text(col, "Steps each button press moves", 14, false);
+        perPressBar = new SeekBar(this);
+        perPressBar.setMax(Prefs.MAX_PER_PRESS - Prefs.MIN_PER_PRESS);
+        col.addView(perPressBar);
+        perPressBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar s, int p, boolean user) {
+                if (user && !updating) {
+                    engine.changeStepsAsync(engine.total(), Prefs.MIN_PER_PRESS + p);
+                    showSteps(engine.total(), Prefs.MIN_PER_PRESS + p);
+                }
             }
 
             @Override
@@ -336,6 +363,29 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
             }
         });
 
+        text(col, "Something not right?", 18, true);
+        text(col, "Copy a report of what Fine Volume sees on this phone (its settings, the "
+                + "volume steps, which sound it's lowering and its recent log) and paste it to "
+                + "whoever is helping you. Play some music first so the report includes it. It "
+                + "contains no personal data and nothing is sent anywhere.", 14, false);
+        button(col, "Copy report", new View.OnClickListener() {
+            @Override
+            public void onClick(final View v) {
+                v.setEnabled(false);
+                engine.reportAsync(new VolumeEngine.ReportCallback() {
+                    @Override
+                    public void onReport(String text) {
+                        v.setEnabled(true);
+                        android.content.ClipboardManager cm =
+                                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("Fine Volume report", text));
+                        android.util.Log.i(VolumeEngine.TAG, "report copied, " + text.length() + " characters");
+                        android.widget.Toast.makeText(MainActivity.this, "Report copied", android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+
         text(col, "How it works", 18, true);
         text(col, "Android can't change the number of volume steps without root. Fine Volume "
                 + "sets your phone's own step just above the level you choose, then lowers the "
@@ -359,17 +409,23 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         return false;
     }
 
+    private void showSteps(int total, int per) {
+        int presses = (total + per - 1) / per;
+        stepsText.setText(String.format(Locale.getDefault(),
+                "%d steps, %d per press: %d presses from silent to full, each the same change in loudness.",
+                total, per, presses));
+    }
+
     private void refresh() {
         if (onSwitch == null) return;
         updating = true;
         boolean on = Prefs.enabled(this);
         onSwitch.setChecked(on);
 
-        int split = engine.split();
         int stock = engine.stockMax();
-        stepsBar.setProgress(split - Prefs.MIN_SPLIT);
-        stepsText.setText(String.format(Locale.getDefault(),
-                "%d steps: your phone's %d steps, each split into %d.", stock * split, stock, split));
+        stepsBar.setProgress((engine.total() - Prefs.MIN_TOTAL) / 5);
+        perPressBar.setProgress(engine.perPress() - Prefs.MIN_PER_PRESS);
+        showSteps(engine.total(), engine.perPress());
 
         int lvl = engine.level();
         volumeBar.setMax(engine.total());
@@ -382,7 +438,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
 
         boolean keys = buttonsOn();
         buttonsStatus.setText(keys
-                ? "On. The volume buttons move one fine step per press. During calls and while "
+                ? "On. Each press of the volume buttons moves the number of steps chosen above. During calls and while "
                         + "the phone rings they work as usual."
                 : "Off. The volume buttons still use your phone's own steps. Turn on \"Fine Volume "
                         + "buttons\" in Accessibility to use the fine steps.");

@@ -230,7 +230,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         if (panel == null) return;
         int lvl = engine.level();
         label.setText(String.valueOf(lvl));
-        slider.set(lvl, engine.total(), engine.split());
+        slider.set(lvl, engine.total(), engine.perPress());
     }
 
     @Override
