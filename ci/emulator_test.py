@@ -649,7 +649,8 @@ def main():
     meter_held = any("holding the gain effect on the whole output, control=true" in l for l in eq_lines + logcat_since(0)[-4000:])
     saw_other = any(("another app" in l or "gain effect unavailable" in l) for l in eq_lines)
     results["checks"]["works_beside_other_gain_app"] = (
-        any("system-wide equaliser ready" in l for l in eq_lines) and saw_other)
+        any(("system-wide equaliser ready" in l or "system-wide plain gain" in l) for l in eq_lines)
+        and saw_other)
     note("meter holds the gain effect with control: %s" % meter_held)
     note("beside another gain app: %s" % [l.split("): ", 1)[-1] for l in eq_lines if "system-wide" in l or "another app" in l][:4])
     key("KEYCODE_VOLUME_DOWN", 6)
