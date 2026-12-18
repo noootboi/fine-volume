@@ -8,11 +8,15 @@ import android.media.audiofx.DynamicsProcessing;
 import android.media.audiofx.Equalizer;
 import android.util.Log;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Turns a fine volume level into the phone's own media step plus a small extra cut.
@@ -22,7 +26,11 @@ import java.util.Map;
  * wanted loudness and lowers the sound by the difference with an audio effect. At an exact
  * stock step the effect is switched off, so nothing extra runs.
  *
- * Everything here runs on the main thread.
+ * Changes run on the app's own "fine-volume" thread.
+ *
+ * Some phones play music on an output that the shared (session 0) effect doesn't reach.
+ * With the one-time ADB permission (DUMP), the app reads which apps are playing and puts
+ * the cut on each app's own sound session instead, like an equaliser app does.
  */
 final class VolumeEngine {
     static final String TAG = "FineVolume";
@@ -59,6 +67,13 @@ final class VolumeEngine {
 
     private AudioEffect globalEffect;
     private final Map<Integer, AudioEffect> sessionEffects = new HashMap<Integer, AudioEffect>();
+    /** Effects on the sound sessions of playing apps, found with the DUMP permission. */
+    private final Map<Integer, AudioEffect> foundEffects = new HashMap<Integer, AudioEffect>();
+    private AudioManager.AudioPlaybackCallback playbackCallback;
+    /** Whether a playing app has its own cut right now; then the shared cut stays off. */
+    private boolean playingCovered;
+    /** Reading the audio report can take a while, so it has its own thread. */
+    private android.os.Handler scanner;
     private volatile String effectStatus = "Not started";
     private volatile boolean active;
 
@@ -305,7 +320,12 @@ final class VolumeEngine {
                 effectStatus = "Starting... waiting for the phone's sound system";
                 retryGlobalEffect(1);
             }
+            if (canFindApps()) {
+                watchPlayback();
+                scanSoon(0);
+            }
         } else {
+            unwatchPlayback();
             effectStatus = sessionEffects.isEmpty()
                     ? "Waiting for a music app to ask for it"
                     : "Working for " + sessionEffects.size() + " app sound session(s)";
@@ -324,6 +344,8 @@ final class VolumeEngine {
         }
         active = false;
         if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
+        if (scanner != null) scanner.removeCallbacksAndMessages(SCAN_TOKEN);
+        unwatchPlayback();
         applyAttenuation(0f);
         releaseEffects();
         effectStatus = "Off";
@@ -355,9 +377,18 @@ final class VolumeEngine {
     }
 
     private void updateGlobalStatus() {
-        effectStatus = globalEffect == null
-                ? "Couldn't attach to the phone's sound output. Try \"Only apps that ask\"."
-                : "Working for all apps (" + effectName(globalEffect) + ")";
+        if (!foundEffects.isEmpty()) {
+            effectStatus = "Working on each playing app's sound (" + foundEffects.size()
+                    + " now)";
+        } else if (globalEffect == null) {
+            effectStatus = "Couldn't attach to the phone's sound output. Try \"Only apps that ask\".";
+        } else if (canFindApps()) {
+            effectStatus = "Working for all apps (" + effectName(globalEffect)
+                    + "), and on each app's own sound while it plays";
+        } else {
+            effectStatus = "Working for all apps (" + effectName(globalEffect) + "). If music "
+                    + "still jumps in big steps, do the one-time computer step below.";
+        }
     }
 
     private void retryGlobalEffect(final int attempt) {
@@ -387,6 +418,179 @@ final class VolumeEngine {
     }
 
     private static final Object RETRY_TOKEN = new Object();
+    private static final Object SCAN_TOKEN = new Object();
+
+    // ---- Each playing app's own sound (needs the one-time DUMP permission) ----------------
+
+    /** True once "adb shell pm grant com.finevolume android.permission.DUMP" has been run. */
+    boolean canFindApps() {
+        return ctx.checkSelfPermission("android.permission.DUMP")
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private synchronized android.os.Handler scanner() {
+        if (scanner == null) {
+            android.os.HandlerThread t = new android.os.HandlerThread("fine-volume-scan");
+            t.start();
+            scanner = new android.os.Handler(t.getLooper());
+        }
+        return scanner;
+    }
+
+    private void watchPlayback() {
+        if (playbackCallback != null) return;
+        playbackCallback = new AudioManager.AudioPlaybackCallback() {
+            @Override
+            public void onPlaybackConfigChanged(List<android.media.AudioPlaybackConfiguration> configs) {
+                scanSoon(300);
+            }
+        };
+        am.registerAudioPlaybackCallback(playbackCallback, scanner());
+    }
+
+    private void unwatchPlayback() {
+        if (playbackCallback == null) return;
+        am.unregisterAudioPlaybackCallback(playbackCallback);
+        playbackCallback = null;
+    }
+
+    private void scanSoon(long delayMs) {
+        android.os.Handler h = scanner();
+        h.removeCallbacksAndMessages(SCAN_TOKEN);
+        h.postAtTime(new Runnable() {
+            @Override
+            public void run() {
+                scanSessions();
+            }
+        }, SCAN_TOKEN, android.os.SystemClock.uptimeMillis() + delayMs);
+    }
+
+    /** Puts the cut on every app that is playing media, and lets go of apps that stopped. */
+    private void scanSessions() {
+        Set<Integer> playing = new HashSet<Integer>();
+        Set<Integer> known = new HashSet<Integer>();
+        if (!readSessions(playing, known)) return;
+        synchronized (this) {
+            if (!active || Prefs.mode(ctx) != Prefs.MODE_GLOBAL) return;
+            boolean changed = false;
+            Iterator<Map.Entry<Integer, AudioEffect>> it = foundEffects.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Integer, AudioEffect> en = it.next();
+                if (!known.contains(en.getKey())) {
+                    en.getValue().release();
+                    it.remove();
+                    changed = true;
+                }
+            }
+            for (Integer id : playing) {
+                if (foundEffects.containsKey(id)) continue;
+                AudioEffect e = createGain(id);
+                if (e == null) continue;
+                foundEffects.put(id, e);
+                changed = true;
+                Log.i(TAG, "found playing session " + id);
+            }
+            boolean covered = false;
+            for (Integer id : playing) if (foundEffects.containsKey(id)) covered = true;
+            if (covered != playingCovered) {
+                playingCovered = covered;
+                changed = true;
+            }
+            if (!changed) return;
+            applyAttenuation(attenuation);
+            updateGlobalStatus();
+        }
+        notifyListeners();
+    }
+
+    /**
+     * Reads the media sessions of apps from the audio service's report. Returns false if
+     * the report was refused, cut short or not understood, so nothing is let go by mistake.
+     */
+    private static boolean readSessions(Set<Integer> playing, Set<Integer> known) {
+        final java.lang.Process p;
+        try {
+            p = new ProcessBuilder("/system/bin/dumpsys", "audio").redirectErrorStream(true).start();
+        } catch (Exception e) {
+            Log.w(TAG, "couldn't read the audio report: " + e);
+            return false;
+        }
+        // Never wait more than a few seconds for the report
+        final java.util.concurrent.atomic.AtomicBoolean timedOut = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread watchdog = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(5000);
+                    timedOut.set(true);
+                    p.destroy();
+                } catch (InterruptedException ignored) {
+                }
+            }
+        });
+        watchdog.setDaemon(true);
+        watchdog.start();
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            String line;
+            boolean inPlayers = false;
+            boolean sawPlayers = false;
+            boolean ended = false;
+            while ((line = r.readLine()) != null) {
+                if (line.contains("Permission Denial") || line.contains("DUMP TIMEOUT")
+                        || line.contains("Can't find service")) {
+                    Log.w(TAG, "audio report not usable: " + line.trim());
+                    return false;
+                }
+                if (!sawPlayers) {
+                    if (line.trim().equals("players:")) {
+                        sawPlayers = true;
+                        inPlayers = true;
+                    }
+                    continue;
+                }
+                if (!inPlayers) continue;
+                if (line.trim().isEmpty()) {
+                    inPlayers = false;
+                    ended = true;
+                    continue;
+                }
+                if (!line.contains("AudioPlaybackConfiguration piid:")) continue;
+                int session = numberAfter(line, "sessionId:");
+                if (session <= 0) continue;
+                if (!(line.contains("usage=USAGE_MEDIA") || line.contains("usage=USAGE_GAME")
+                        || line.contains("usage=USAGE_UNKNOWN"))) continue;
+                if (line.contains("state:released")) continue;
+                known.add(session);
+                if (line.contains("state:started")) playing.add(session);
+            }
+            if (timedOut.get() || !sawPlayers || !ended) {
+                Log.w(TAG, "audio report incomplete (players list found: " + sawPlayers + ")");
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "couldn't read the audio report: " + e);
+            return false;
+        } finally {
+            watchdog.interrupt();
+            p.destroy();
+        }
+    }
+
+    private static int numberAfter(String line, String key) {
+        int i = line.indexOf(key);
+        if (i < 0) return -1;
+        i += key.length();
+        int j = i;
+        while (j < line.length() && Character.isDigit(line.charAt(j))) j++;
+        if (j == i) return -1;
+        try {
+            return Integer.parseInt(line.substring(i, j));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
     private long lastPressRetry;
 
     private synchronized void applyAttenuation(float db) {
@@ -405,7 +609,19 @@ final class VolumeEngine {
                 globalEffect.release();
                 globalEffect = createGain(0);
             }
-            if (globalEffect != null) setGain(globalEffect, db);
+            // When playing apps have their own cut, the shared one stays off so the sound
+            // isn't lowered twice
+            if (globalEffect != null) setGain(globalEffect, playingCovered ? 0f : db);
+        }
+        for (Map.Entry<Integer, AudioEffect> en : foundEffects.entrySet()) {
+            AudioEffect e = en.getValue();
+            if (!e.hasControl()) {
+                e.release();
+                e = createGain(en.getKey());
+                if (e == null) continue;
+                en.setValue(e);
+            }
+            setGain(e, db);
         }
         Iterator<AudioEffect> it = sessionEffects.values().iterator();
         while (it.hasNext()) setGain(it.next(), db);
@@ -468,6 +684,9 @@ final class VolumeEngine {
         }
         for (AudioEffect e : sessionEffects.values()) e.release();
         sessionEffects.clear();
+        for (AudioEffect e : foundEffects.values()) e.release();
+        foundEffects.clear();
+        playingCovered = false;
     }
 
     // ---- Listeners ----------------------------------------------------------------------

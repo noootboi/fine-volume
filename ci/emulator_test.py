@@ -164,6 +164,8 @@ def main():
     adb("install", "-r", "-g", METER, check=True)
     sh("pm grant %s android.permission.RECORD_AUDIO" % METER_PKG)
     sh("pm grant %s android.permission.POST_NOTIFICATIONS" % PKG)
+    # The optional one-time computer step: lets the app find each playing app's sound session
+    note("DUMP grant: " + (sh("pm grant %s android.permission.DUMP 2>&1" % PKG).strip() or "ok"))
     perms = sh("dumpsys package %s | grep -i permission" % PKG)
     save("permissions.txt", perms)
     results["checks"]["no_internet_permission"] = "android.permission.INTERNET" not in perms
@@ -293,6 +295,24 @@ def main():
         r["step"] == r["phone_step_logged"] for r in rows)
     in_between = [r for r in rows if r["cut_db"] < -0.05]
     results["checks"]["in_between_levels_used"] = len(in_between) > 0
+
+    # The cut lands on the music app's own session (it sends no request for effects in
+    # this mode), and the sound isn't lowered twice: each in-between level is as much
+    # quieter than the full stock step as the app says
+    log = sh("logcat -d -s FineVolume:I FineVolume:W")
+    meter_sessions = re.findall(r"package:%s .*? session:(\d+)" % re.escape(METER_PKG),
+                                sh("dumpsys audio"))
+    note("meter sessions: %s" % meter_sessions)
+    results["checks"]["found_playing_app"] = any(
+        ("found playing session %s" % m) in log for m in meter_sessions)
+    full = {r["step"]: r["hal_db"] for r in hal_rows if abs(r["cut_db"]) < 0.05}
+    errors = []
+    for r in hal_rows:
+        if r["cut_db"] < -0.5 and r["step"] in full and r["level"] > 3:
+            errors.append(round((r["hal_db"] - full[r["step"]]) - r["cut_db"], 2))
+    results["cut_errors_db"] = errors
+    note("measured minus intended cut, dB: %s" % errors)
+    results["checks"]["cut_matches_target"] = bool(errors) and max(abs(e) for e in errors) <= 1.5
 
     # Someone else changes the volume (the stock panel, a headset)
     mark = logcat_len()

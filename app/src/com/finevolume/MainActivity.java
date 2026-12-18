@@ -44,6 +44,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
     private RadioButton modeGlobal;
     private RadioButton modePerApp;
     private TextView effectText;
+    private TextView computerStep;
     private Button notifyButton;
     private boolean updating;
 
@@ -276,6 +277,12 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
             }
         });
         effectText = text(col, "", 14, false);
+        computerStep = text(col, "One-time computer step, if music still jumps in big steps: "
+                + "connect the phone to a computer with ADB (USB debugging on) and run\n\n"
+                + "adb shell pm grant com.finevolume android.permission.DUMP\n\n"
+                + "Then Fine Volume can see which apps are playing and lower each one's sound "
+                + "directly. It still never goes online.", 14, false);
+        computerStep.setTextIsSelectable(true);
 
         notifyButton = button(col, "Allow the status notification", new View.OnClickListener() {
             @Override
@@ -345,6 +352,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         modeGlobal.setChecked(!perApp);
         modePerApp.setChecked(perApp);
         effectText.setText("Sound effect: " + engine.effectStatus());
+        computerStep.setVisibility(!perApp && !engine.canFindApps() ? View.VISIBLE : View.GONE);
 
         boolean needNotify = Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)

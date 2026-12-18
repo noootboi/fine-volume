@@ -47,6 +47,20 @@ adb shell settings put secure accessibility_enabled 1
 
 (That replaces any other accessibility services you have on; add them with `:` between.)
 
+## If the music still jumps in big steps
+
+Some phones, Motorola's included, play music on an output that the shared effect doesn't
+reach, so you only hear the stock steps. A one-time step from a computer fixes that: it lets
+Fine Volume see which apps are playing and lower each app's own sound directly, like an
+equaliser app. Turn on USB debugging on the phone, connect it to a computer with ADB, and run
+
+```
+adb shell pm grant com.finevolume android.permission.DUMP
+```
+
+The permission stays after updates. The app still has no internet access. The status line
+then reads "Working on each playing app's sound" while music plays.
+
 ## If it makes no difference
 
 The default mode, **All apps**, attaches the effect to the phone's whole sound output. Some
