@@ -19,12 +19,12 @@ final class Diag {
     private Diag() {}
 
     static void i(String msg) {
-        Diag.i(msg);
+        Log.i(VolumeEngine.TAG, msg);
         keep("I " + msg);
     }
 
     static void w(String msg) {
-        Diag.w(msg);
+        Log.w(VolumeEngine.TAG, msg);
         keep("W " + msg);
     }
 

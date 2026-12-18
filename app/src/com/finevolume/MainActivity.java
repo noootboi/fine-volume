@@ -74,11 +74,13 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
     static final String[] WHATS_NEW = {
         "Fine Volume now uses one gain on your phone's whole sound. It stays on all the time and only its amount changes, so the fades and dips are gone.",
         "When your phone's own volume step has to move, the gain moves with it at the same moment, so the change is smooth.",
-        "One press is one step: a bouncing button or a slightly long press no longer moves two steps. Holding a button still moves several.",
+        "One press is one step: a bouncing button or a slightly long press no longer moves two steps. Hold a button for more than half a second to keep moving.",
         "Choose how many steps there are and how many each press moves, under Number of steps.",
         "If another equaliser or volume app uses your phone's gain effect, Fine Volume works alongside it with the phone's equaliser and says so on this screen.",
         "Copy report now includes Fine Volume's recent log.",
     };
+
+    private android.app.AlertDialog whatsNew;
 
     private void showWhatsNew() {
         long code;
@@ -90,15 +92,22 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         } catch (Exception e) {
             return;
         }
-        android.content.SharedPreferences p = Prefs.of(this);
+        final android.content.SharedPreferences p = Prefs.of(this);
+        final long seen = code;
         if (p.getLong("seen_version", -1) == code) return;
-        p.edit().putLong("seen_version", code).apply();
+        if (whatsNew != null && whatsNew.isShowing()) return;
         StringBuilder b = new StringBuilder();
         for (String line : WHATS_NEW) b.append("\u2022 ").append(line).append("\n\n");
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("What's new in Fine Volume " + name)
+        whatsNew = new android.app.AlertDialog.Builder(this)
+                .setTitle("What's new in Fine Volume " + (name != null ? name : ""))
                 .setMessage(b.toString().trim())
-                .setPositiveButton("OK", null)
+                .setPositiveButton("OK", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        // Seen once OK is tapped, so it shows again if it was closed some other way
+                        p.edit().putLong("seen_version", seen).apply();
+                    }
+                })
                 .show();
         Diag.i("showed what's new for version " + name);
     }
@@ -112,6 +121,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
     @Override
     protected void onDestroy() {
         if (shizuku != null) shizuku.cancel();
+        if (whatsNew != null && whatsNew.isShowing()) whatsNew.dismiss();
         super.onDestroy();
     }
 
@@ -415,7 +425,9 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
                         android.content.ClipboardManager cm =
                                 (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                         cm.setPrimaryClip(android.content.ClipData.newPlainText("Fine Volume report", text));
-                        Diag.i("report copied, " + text.length() + " characters");
+                        String global = "";
+                        for (String line : text.split("\n")) if (line.startsWith("global:")) global = line;
+                        Diag.i("report copied, " + text.length() + " characters, " + global);
                         android.widget.Toast.makeText(MainActivity.this, "Report copied", android.widget.Toast.LENGTH_SHORT).show();
                     }
                 });

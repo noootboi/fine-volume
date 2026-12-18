@@ -12,7 +12,7 @@ REQUIRED = [
     "even_steps_going_up", "even_steps_going_down", "each_press_moves_chosen_steps", "report_copies",
     "smooth_step_changes", "bounce_is_one_step", "slightly_long_press_is_one_step",
     "works_beside_other_gain_app", "even_steps_beside_other_gain_app", "no_jump_beside_other_gain_app",
-    "whats_new_shown",
+    "whats_new_shown", "holding_repeats", "real_version_number",
 ]
 r = json.load(open(sys.argv[1]))
 checks = r.get("checks", {})

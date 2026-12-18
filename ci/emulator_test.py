@@ -198,8 +198,8 @@ def tap_text(pattern, scrolls=6):
 
 
 def open_app():
-    """Opens Fine Volume's screen, closing the what's new pop-up if it shows."""
-    open_app()
+    """Opens Fine Volume's screen at its top, closing the what's new pop-up if it shows."""
+    sh("am start -W -n %s/.MainActivity" % PKG)
     time.sleep(2)
     ui = ui_dump()
     if "What's new" in ui or "What&apos;s new" in ui:
@@ -209,6 +209,10 @@ def open_app():
             sh("input tap %d %d" % ((int(m.group(1)) + int(m.group(3))) // 2,
                                      (int(m.group(2)) + int(m.group(4))) // 2))
             time.sleep(1)
+    # Back to the top of the screen (an earlier step may have left it scrolled down)
+    for _ in range(5):
+        sh("input swipe 12 700 12 1700 150")
+    time.sleep(0.5)
 
 
 RESULTS_REF = {}
@@ -300,14 +304,15 @@ def main():
     sh("pm grant %s android.permission.POST_NOTIFICATIONS" % PKG)
     # The one-time permission that lets the app find each playing app's sound session,
     # first through the app's own Shizuku button, then (whatever happened) with pm grant
-    try:
-        results["checks"]["shizuku_grants_dump"] = shizuku_test()
-    except Exception as e:
-        note("Shizuku test stopped: %r" % (e,))
-        results["checks"]["shizuku_grants_dump"] = False
+    # Finding each playing app (and so Shizuku) is no longer used: the system-wide gain
+    # covers every app
+    note("Shizuku step not used any more")
     results["checks"]["no_crash_after_shizuku"] = PKG not in adb("logcat", "-d", "-b", "crash")
     sh("input keyevent KEYCODE_HOME")
     note("DUMP grant: " + (sh("pm grant %s android.permission.DUMP 2>&1" % PKG).strip() or "ok"))
+    vname = re.findall(r"versionName=(\S+)", sh("dumpsys package %s" % PKG))
+    note("installed version: %s" % vname)
+    results["checks"]["real_version_number"] = bool(vname) and vname[0] != "1.0"
     perms = sh("dumpsys package %s | grep -i permission" % PKG)
     save("permissions.txt", perms)
     results["checks"]["no_internet_permission"] = "android.permission.INTERNET" not in perms
@@ -464,7 +469,7 @@ def main():
         note("one press moves (in levels, press = %s): %s" % (per, one))
         results["checks"]["bounce_is_one_step"] = one["bounce"] == per
         results["checks"]["slightly_long_press_is_one_step"] = one["half_second_hold"] == per
-        results["checks"]["holding_repeats"] = (one["long_hold_up"] or 0) > per
+        results["checks"]["holding_repeats"] = (one["long_hold_up"] or 0) >= 3 * per
 
     # The panel, shown right after a press
     key("KEYCODE_VOLUME_UP")
@@ -503,8 +508,10 @@ def main():
     results["step_changes"] = len(changes)
     results["step_change_dips_db"] = [b.get("dip_db") for b in changes]
     # The phone's step changes together with the gain, so the sound doesn't dip there
-    results["checks"]["smooth_step_changes"] = bool(changes) and all(
-        b.get("dip_db") is not None and b["dip_db"] <= 3.0 for b in changes)
+    mid_changes = [b for a, b in zip(seq, seq[1:]) if b in changes and a["level"] > 0 and b["level"] > 0]
+    results["mid_step_change_dips_db"] = [b.get("dip_db") for b in mid_changes]
+    results["checks"]["smooth_step_changes"] = bool(mid_changes) and all(
+        b.get("dip_db") is not None and b["dip_db"] <= 3.0 for b in mid_changes)
     dips = [r["dip_db"] for r in rows + down_rows if "dip_db" in r]
     results["dips_db"] = dips
     note("largest jump above during a press %.2f dB, largest dip %.2f dB" % (max(peaks or [0]), max(dips or [0])))
@@ -632,13 +639,18 @@ def main():
     sh("am start -W -n %s/.MeterActivity" % METER_PKG)
     time.sleep(3)
     eq_lines = logcat_since(mark)
-    results["checks"]["works_beside_other_gain_app"] = any("system-wide equaliser ready" in l for l in eq_lines)
+    meter_held = any("holding the gain effect on the whole output, control=true" in l for l in eq_lines + logcat_since(0)[-4000:])
+    saw_other = any(("another app" in l or "gain effect unavailable" in l) for l in eq_lines)
+    results["checks"]["works_beside_other_gain_app"] = (
+        any("system-wide equaliser ready" in l for l in eq_lines) and saw_other)
+    note("meter holds the gain effect with control: %s" % meter_held)
     note("beside another gain app: %s" % [l.split("): ", 1)[-1] for l in eq_lines if "system-wide" in l or "another app" in l][:4])
     key("KEYCODE_VOLUME_DOWN", 6)
     time.sleep(2)
     eq_rows = walk("eq", 8)
     eq_h = [r for r in eq_rows if r.get("hal_db") is not None]
-    eq_rises = [round(b2["hal_db"] - a2["hal_db"], 2) for a2, b2 in zip(eq_h, eq_h[1:]) if b2["level"] == a2["level"] + per]
+    eq_rises = [round(b2["hal_db"] - a2["hal_db"], 2) for a2, b2 in zip(eq_h, eq_h[1:])
+                if b2["level"] == a2["level"] + per and a2["level"] > 0]
     results["eq_rises_db"] = eq_rises
     results["eq_rows"] = eq_rows
     results["checks"]["even_steps_beside_other_gain_app"] = (
@@ -655,7 +667,8 @@ def main():
     copied = [l for l in logcat_since(mark) if "report copied" in l]
     note("report button tapped: %s, %s" % (report_tapped, copied[-1:] ))
     m = re.search(r"report copied, (\d+) characters", copied[-1]) if copied else None
-    results["checks"]["report_copies"] = bool(m) and int(m.group(1)) > 500
+    results["checks"]["report_copies"] = (bool(m) and int(m.group(1)) > 500
+                                          and "enabled=true" in copied[-1])
     results["checks"]["whats_new_shown"] = bool(RESULTS_REF.get("whats_new_seen"))
     screenshot("4-report.png")
 

@@ -37,7 +37,7 @@ final class VolumeEngine {
     static final String TAG = "FineVolume";
 
     /** How far below the phone's quietest step the extra-quiet levels reach, in dB. */
-    static final float BELOW_FIRST_STEP_DB = 18f;
+    static final float BELOW_FIRST_STEP_DB = 14f;
     /** Effect priority: above the usual 0, so this app keeps control of its own effect. */
     private static final int PRIORITY = 1000;
     private static final int STREAM = AudioManager.STREAM_MUSIC;
@@ -556,6 +556,8 @@ final class VolumeEngine {
         if (Prefs.mode(ctx) == Prefs.MODE_GLOBAL) {
             // One effect on the phone's whole sound output, always on; only its gain changes
             unwatchPlayback();
+            dpRefused = false;
+            eqNoControlLogged = false;
             globalEffect = createGlobalGain();
             updateGlobalStatus();
             // Just after an install or update the sound system may not know the app yet
@@ -588,8 +590,9 @@ final class VolumeEngine {
                 setStockIndex(idx);
                 pauseForPhone(STEP_SETTLE_MS);
             }
-            level = levelAtOrBelow(idx);
+            // The fine level is kept for the next start; while off, the stock step shows
             Prefs.setLevel(ctx, level);
+            level = levelAtOrBelow(idx);
         }
         active = false;
         if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
@@ -913,7 +916,7 @@ final class VolumeEngine {
     private static final long RAMP_TICK_MS = 10;
     private static final int RAMP_TICKS = 8;
     /** Ticks of the glide that carries a change of the phone's step (10 ms each). */
-    private static final int CROSS_TICKS = 6;
+    private static final int CROSS_TICKS = 16;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
     private static final int DUCK_TICKS = 10;
@@ -921,7 +924,7 @@ final class VolumeEngine {
     /** How much louder than the level the phone's own step may be, cut back by the effect. */
     private static final float SLACK_DB = 10f;
     /** A step change this soon after this app's own is the phone adjusting it. */
-    private static final long ECHO_WINDOW_MS = 3000;
+    private static final long ECHO_WINDOW_MS = 1200;
     private long lastOwnStepAt;
     private boolean reasserted;
 
@@ -960,7 +963,7 @@ final class VolumeEngine {
     /** Glides the gain to db and changes the phone's step halfway through the glide. */
     private synchronized void rampAcross(int idx, float db) {
         float from = attenuation;
-        int n = Math.max(CROSS_TICKS, ticks(from, db, CROSS_TICKS));
+        int n = CROSS_TICKS;
         if (!onWorker()) {
             setStockIndex(idx);
             applyAttenuation(db);
@@ -1032,10 +1035,17 @@ final class VolumeEngine {
         }
         if (globalEffect != null) {
             if (!globalEffect.hasControl()) {
-                // Another app took the effect over; take it back with a new one
-                Diag.w("lost control of the system-wide effect; making a new one");
-                globalEffect.release();
-                globalEffect = createGlobalGain();
+                if (globalEffect instanceof DynamicsProcessing) {
+                    // Another app took the gain effect over: use the equaliser from here
+                    Diag.w("lost control of the system-wide gain effect; using the equaliser");
+                    dpRefused = true;
+                    globalEffect.release();
+                    globalEffect = createGlobalGain();
+                    updateGlobalStatus();
+                } else if (!eqNoControlLogged) {
+                    eqNoControlLogged = true;
+                    Diag.w("another app also controls the equaliser; the cut may not apply");
+                }
             }
             // When playing apps have their own cut, the shared one stays off so the sound
             // isn't lowered twice
@@ -1062,7 +1072,42 @@ final class VolumeEngine {
      * say), the two would fight over it, so the phone's equaliser is used instead.
      */
     private AudioEffect createGlobalGain() {
-        try {
+        AudioEffect e = makeGlobalGain();
+        if (e != null) {
+            final AudioEffect watched = e;
+            e.setControlStatusListener(new AudioEffect.OnControlStatusChangeListener() {
+                @Override
+                public void onControlStatusChange(AudioEffect effect, boolean controlGranted) {
+                    if (controlGranted) return;
+                    // Another app took the effect: switch to one this app controls and put
+                    // the cut back straight away, not at the next press
+                    later(new Runnable() {
+                        @Override
+                        public void run() {
+                            synchronized (VolumeEngine.this) {
+                                if (!active || globalEffect != watched) return;
+                                Diag.w("another app took the system-wide effect; switching");
+                                if (watched instanceof DynamicsProcessing) dpRefused = true;
+                                watched.release();
+                                globalEffect = createGlobalGain();
+                                updateGlobalStatus();
+                                applyAttenuation(attenuation);
+                            }
+                            notifyListeners();
+                        }
+                    });
+                }
+            });
+        }
+        return e;
+    }
+
+    /** Set once the gain effect has been refused, so it isn't asked for at every press. */
+    private volatile boolean dpRefused;
+    private boolean eqNoControlLogged;
+
+    private AudioEffect makeGlobalGain() {
+        if (!dpRefused) try {
             DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
                     DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
                     false, 0, false, 0, false, 0, false).build();
@@ -1077,8 +1122,10 @@ final class VolumeEngine {
             }
             Diag.w("another app controls the system-wide gain effect; using the equaliser");
             dp.release();
+            dpRefused = true;
         } catch (Throwable t) {
             Diag.w("gain effect unavailable on the whole output (" + t.getMessage() + "); using the equaliser");
+            dpRefused = true;
         }
         otherAppHasGain = true;
         try {
@@ -1141,12 +1188,21 @@ final class VolumeEngine {
             if (e instanceof DynamicsProcessing) {
                 ((DynamicsProcessing) e).setInputGainAllChannelsTo(g);
             } else if (e instanceof Equalizer) {
+                // Every band to the same level, in one call, so no half-changed shape is heard
                 Equalizer q = (Equalizer) e;
                 short[] range = q.getBandLevelRange();
                 int mb = Math.round(g * 100f);
                 short lvl = (short) Math.max(range[0], Math.min(0, mb));
-                short bands = q.getNumberOfBands();
-                for (short b = 0; b < bands; b++) q.setBandLevel(b, lvl);
+                Equalizer.Settings st = new Equalizer.Settings();
+                st.curPreset = -1;
+                st.numBands = q.getNumberOfBands();
+                st.bandLevels = new short[st.numBands];
+                for (int b = 0; b < st.numBands; b++) st.bandLevels[b] = lvl;
+                try {
+                    q.setProperties(st);
+                } catch (RuntimeException ex) {
+                    for (short b = 0; b < st.numBands; b++) q.setBandLevel(b, lvl);
+                }
             }
             // The effect stays on, at 0 dB on the phone's own steps. Switching it on and off
             // makes some phones move the music to another output, which pops and lets a

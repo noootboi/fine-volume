@@ -55,6 +55,10 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         engine.addListener(this);
         if (Prefs.enabled(this) && !VolumeService.isRunning()) VolumeService.start(this);
         audioMode = am.getMode();
+        if (Build.VERSION.SDK_INT >= 31 && modeListener != null) {
+            am.removeOnModeChangedListener((AudioManager.OnModeChangedListener) modeListener);
+            modeListener = null;
+        }
         if (Build.VERSION.SDK_INT >= 31) {
             AudioManager.OnModeChangedListener l = new AudioManager.OnModeChangedListener() {
                 @Override
@@ -85,46 +89,39 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
             return false;
         }
-        boolean up = code == KeyEvent.KEYCODE_VOLUME_UP;
+        final boolean up = code == KeyEvent.KEYCODE_VOLUME_UP;
         long now = event.getEventTime();
-        long lastEvent = up ? lastUpEventAt : lastDownEventAt;
+        long lastPress = up ? lastUpPressAt : lastDownPressAt;
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         // Only the volume buttons are logged, never other keys
-        Diag.i(" key " + (up ? "volume up" : "volume down")
-                + (event.getAction() == KeyEvent.ACTION_DOWN ? " pressed" : " released")
-                + " repeat=" + event.getRepeatCount() + " gap=" + (lastEvent == 0 ? -1 : now - lastEvent)
+        Diag.i(" key " + (up ? "volume up" : "volume down") + (down ? " pressed" : " released")
+                + " repeat=" + event.getRepeatCount()
+                + " sincePress=" + (lastPress == 0 ? -1 : now - lastPress)
                 + "ms late=" + (android.os.SystemClock.uptimeMillis() - now) + "ms");
-        if (up) lastUpEventAt = now;
-        else lastDownEventAt = now;
         if (event.getAction() == KeyEvent.ACTION_UP) {
             // Only swallow the release of a press this service took
             boolean took = up ? consumedUp : consumedDown;
             if (up) consumedUp = false;
             else consumedDown = false;
+            stopRepeat(up);
             return took;
         }
-        if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-        boolean held = up ? consumedUp : consumedDown;
+        if (!down) return false;
         if (event.getRepeatCount() > 0) {
-            // The button is being held. One press is one step: repeats count only once it has
-            // been held a while, and then no faster than a few a second
-            if (!held) return false;
-            long heldFor = now - event.getDownTime();
-            long lastStep = up ? lastUpStepAt : lastDownStepAt;
-            if (heldFor >= HOLD_BEFORE_REPEAT_MS && now - lastStep >= REPEAT_EVERY_MS) {
-                engine.stepAsync(up ? 1 : -1);
-                if (up) lastUpStepAt = now;
-                else lastDownStepAt = now;
-                showPanelSoon();
-            }
-            return true;
+            // Android's own repeats of a held button: this app repeats on its own timer
+            // instead (below), so these are swallowed and never add a step
+            return up ? consumedUp : consumedDown;
         }
-        if (lastEvent != 0 && now - lastEvent < BOUNCE_MS) {
-            // A second press this soon is the button bouncing, not a person: one step only
+        if (lastPress != 0 && now - lastPress < BOUNCE_MS) {
+            // A second press this soon after the last one is the button bouncing, not a
+            // person: one step only
             Diag.i("ignored a bounce of the volume button");
             if (up) consumedUp = true;
             else consumedDown = true;
             return true;
         }
+        if (up) lastUpPressAt = now;
+        else lastDownPressAt = now;
         if (!shouldHandle()) {
             Diag.i("key passed to the phone: enabled=" + Prefs.enabled(this)
                     + " active=" + engine.isActive() + " mode=" + audioMode);
@@ -133,16 +130,44 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
 
         // Answer straight away; the volume change and the panel follow a moment later
         engine.stepAsync(up ? 1 : -1);
-        if (up) {
-            consumedUp = true;
-            lastUpStepAt = now;
-        } else {
-            consumedDown = true;
-            lastDownStepAt = now;
-        }
+        if (up) consumedUp = true;
+        else consumedDown = true;
+        startRepeat(up);
         showPanelSoon();
         return true;
     }
+
+    /**
+     * While a button stays held past HOLD_BEFORE_REPEAT_MS, step every REPEAT_EVERY_MS until
+     * it's released (and never for more than a few seconds, in case a release is lost).
+     */
+    private void startRepeat(final boolean up) {
+        stopRepeat(up);
+        final long started = android.os.SystemClock.uptimeMillis();
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                boolean held = up ? consumedUp : consumedDown;
+                if (!held || android.os.SystemClock.uptimeMillis() - started > MAX_HOLD_MS) return;
+                engine.stepAsync(up ? 1 : -1);
+                showPanelSoon();
+                handler.postDelayed(this, REPEAT_EVERY_MS);
+            }
+        };
+        if (up) upRepeat = r;
+        else downRepeat = r;
+        handler.postDelayed(r, HOLD_BEFORE_REPEAT_MS);
+    }
+
+    private void stopRepeat(boolean up) {
+        Runnable r = up ? upRepeat : downRepeat;
+        if (r != null) handler.removeCallbacks(r);
+        if (up) upRepeat = null;
+        else downRepeat = null;
+    }
+
+    private Runnable upRepeat;
+    private Runnable downRepeat;
 
     private void showPanelSoon() {
         if (Prefs.panel(this)) {
@@ -157,14 +182,14 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
 
     /** A press must be held this long before it repeats. */
     private static final long HOLD_BEFORE_REPEAT_MS = 600;
-    /** While held, at most one step this often. */
+    /** While held, one step this often. */
     private static final long REPEAT_EVERY_MS = 150;
-    /** A second press of the same button within this time is a bounce. */
-    private static final long BOUNCE_MS = 60;
-    private long lastUpEventAt;
-    private long lastDownEventAt;
-    private long lastUpStepAt;
-    private long lastDownStepAt;
+    /** Never repeat for longer than this, in case a release is lost. */
+    private static final long MAX_HOLD_MS = 8000;
+    /** A second press of the same button within this time of the last press is a bounce. */
+    private static final long BOUNCE_MS = 50;
+    private long lastUpPressAt;
+    private long lastDownPressAt;
     /** The phone's audio mode (normal, call, ringing), kept up to date without asking each press. */
     private volatile int audioMode = AudioManager.MODE_NORMAL;
     private Object modeListener;
