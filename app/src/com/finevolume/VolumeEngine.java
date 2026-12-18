@@ -37,7 +37,7 @@ final class VolumeEngine {
     static final String TAG = "FineVolume";
 
     /** How far below the phone's quietest step the extra-quiet levels reach, in dB. */
-    static final float BELOW_FIRST_STEP_DB = 14f;
+    static final float BELOW_FIRST_STEP_DB = 12f;
     /** Effect priority: above the usual 0, so this app keeps control of its own effect. */
     private static final int PRIORITY = 1000;
     private static final int STREAM = AudioManager.STREAM_MUSIC;
@@ -915,8 +915,10 @@ final class VolumeEngine {
     private static final double RAMP_AMP_STEP = 0.06;
     private static final long RAMP_TICK_MS = 10;
     private static final int RAMP_TICKS = 8;
+    /** The equaliser's bands, all set alike, cut music by about this fraction less. */
+    private static final float EQ_COMP = 1.15f;
     /** Ticks of the glide that carries a change of the phone's step (10 ms each). */
-    private static final int CROSS_TICKS = 16;
+    private static final int CROSS_TICKS = 24;
     /** The fade around a change of the phone's own step. */
     private static final float DUCK_DB = 18f;
     private static final int DUCK_TICKS = 10;
@@ -971,7 +973,11 @@ final class VolumeEngine {
         }
         double a0 = amp(from);
         double a1 = amp(db);
-        int mid = n / 2;
+        // The phone applies its step a little after it's asked, and a step landing early
+        // going up (or late going down) would be heard as a bump; so ask a little after the
+        // middle going up and a little before it going down
+        boolean up = idx > stockIndex();
+        int mid = Math.max(1, Math.round(n * (up ? 0.65f : 0.35f)));
         for (int i = 1; i <= n; i++) {
             if (i < n) setAllGains(dbOf(a0 + (a1 - a0) * i / n));
             if (i == mid) setStockIndex(idx);
@@ -1132,7 +1138,7 @@ final class VolumeEngine {
             Equalizer eq = new Equalizer(PRIORITY, 0);
             if (!eq.hasControl()) Diag.w("another app also controls the equaliser");
             eq.setEnabled(true);
-            maxCut = Math.max(3f, -eq.getBandLevelRange()[0] / 100f);
+            maxCut = Math.max(3f, -eq.getBandLevelRange()[0] / 100f / EQ_COMP);
             Diag.i("system-wide equaliser ready, range " + eq.getBandLevelRange()[0] / 100 + " dB");
             return eq;
         } catch (Throwable t) {
@@ -1191,7 +1197,9 @@ final class VolumeEngine {
                 // Every band to the same level, in one call, so no half-changed shape is heard
                 Equalizer q = (Equalizer) e;
                 short[] range = q.getBandLevelRange();
-                int mb = Math.round(g * 100f);
+                // Equal bands cut less between their centres than at them; on music this
+                // averages to about 85% of the band setting, so ask for a little more
+                int mb = Math.round(g * EQ_COMP * 100f);
                 short lvl = (short) Math.max(range[0], Math.min(0, mb));
                 Equalizer.Settings st = new Equalizer.Settings();
                 st.curPreset = -1;
