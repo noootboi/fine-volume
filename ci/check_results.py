@@ -7,6 +7,8 @@ REQUIRED = [
     "finished", "no_internet_permission", "service_foreground", "buttons_move_fine_level",
     "steps_set", "in_between_levels_used", "speaker_meter_works", "each_step_louder", "panel_shown",
     "no_crash", "no_crash_after_shizuku", "keys_reach_app", "no_press_leaks", "found_playing_app", "cut_matches_target",
+    "each_step_quieter_going_down", "same_loudness_up_and_down", "no_jump_during_a_press",
+    "no_jump_on_quick_presses",
 ]
 r = json.load(open(sys.argv[1]))
 checks = r.get("checks", {})

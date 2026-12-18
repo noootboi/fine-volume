@@ -12,7 +12,8 @@ levels between them, like Samsung's Sound Assistant:
 - **Steps:** choose to split each of your phone's steps into 1 to 20. With 15 stock steps
   and a split of 4 you get 60 steps; a split of 10 gives 150.
 - **How:** for each level it sets your phone's own step just above it, then lowers the sound
-  by the difference with an audio effect. At an exact stock step the effect switches off.
+  by the difference with an audio effect, eased in over a few milliseconds so it doesn't click.
+  The effect stays on while Fine Volume is on (at 0 dB on a stock step).
 - **Quieter than the quietest step:** the first few levels go below your phone's lowest
   step, down to about 18 dB quieter.
 - **Never louder** than your phone's maximum.

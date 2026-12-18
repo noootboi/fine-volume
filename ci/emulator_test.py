@@ -77,11 +77,17 @@ def last_level():
     return None
 
 
-def hal_power():
-    """What the phone actually sends to the speaker, after every effect (the meter app's
-    Visualizer sits before Fine Volume's effect, so it can't hear the cut). Median of the
-    last half second of the audio output's own signal power log, in dB."""
+def hal_history(n):
+    """The last n readings (50 ms each) of the audio output's own signal power, in dB."""
+    vals = music_power_history()
+    return vals[-n:]
+
+
+def music_power_history():
+    """The 50 ms signal power readings of the output thread that is playing the loudest
+    (the meter's tone), oldest first."""
     out = sh("dumpsys media.audio_flinger")
+    best, best_level = [], None
     for block in out.split("Output thread")[1:]:
         i = block.find("Signal power history (resolution: 50.0 ms)")
         if i < 0:
@@ -92,8 +98,20 @@ def hal_power():
                 break
             vals += [float(x) for x in re.findall(r"-?\d+\.\d", line.split(": ", 1)[1])]
         if len(vals) >= 5:
-            last = sorted(vals[-10:])
-            return last[len(last) // 2]
+            level = sorted(vals[-10:])[len(vals[-10:]) // 2]
+            if best_level is None or level > best_level:
+                best, best_level = vals, level
+    return best
+
+
+def hal_power():
+    """What the phone actually sends to the speaker, after every effect (the meter app's
+    Visualizer sits before Fine Volume's effect, so it can't hear the cut). Median of the
+    last half second of the audio output's own signal power log, in dB."""
+    vals = music_power_history()
+    if len(vals) >= 5:
+        last = sorted(vals[-10:])
+        return last[len(last) // 2]
     return None
 
 
@@ -329,17 +347,25 @@ def main():
     note("after pressing down: %s" % (lvl,))
     results["checks"]["buttons_move_fine_level"] = bool(lvl and lvl[0] == 0)
 
-    def walk(label, count):
+    def walk(label, count, down=False):
         rows = []
+        prev = hal_power()
         for i in range(count):
-            key("KEYCODE_VOLUME_UP")
+            key("KEYCODE_VOLUME_DOWN" if down else "KEYCODE_VOLUME_UP")
             time.sleep(0.6)
+            # The output's loudness every 50 ms around the press, to catch a brief jump
+            around = hal_history(16)
             lv = last_level()
             rms = meter_rms()
             hal = hal_power()
             truth = phone_music_index()
             row = {"level": lv[0], "total": lv[1], "step": lv[2], "cut_db": lv[3],
-                   "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms, "hal_db": hal}
+                   "phone_step_logged": lv[4], "phone_step_dumpsys": truth, "rms_db": rms,
+                   "hal_db": hal, "dir": "down" if down else "up"}
+            if around and hal is not None and prev is not None:
+                row["peak_over_db"] = round(max(around) - max(prev, hal), 2)
+                row["dip_db"] = round(min(prev, hal) - min(around), 2)
+            prev = hal
             rows.append(row)
             if row["cut_db"] < -0.5 and not os.path.exists(os.path.join(OUT, "audio_flinger_mid.txt")):
                 # The effect chain while a cut is on: is the meter after the cut?
@@ -358,12 +384,38 @@ def main():
     rows = first + walk("low", 3 * split + 1)
 
     # Further up the range too
+    down_rows = []
     if True:
         target = (stock_max // 2) * split
         cur = rows[-1]["level"]
         key("KEYCODE_VOLUME_UP", target - cur - 1)
         time.sleep(1.5)
         rows += walk("mid", 2 * split + 1)
+        # And back down over the same levels
+        down_rows = walk("down", 2 * split + 1, down=True)
+
+        # Quick presses, as when a button is held: the sound must never jump past where
+        # it starts and ends
+        start = hal_power()
+        t0 = time.time()
+        key("KEYCODE_VOLUME_UP", split + 2)
+        time.sleep(1.5)
+        end = hal_power()
+        burst_up = hal_history(int((time.time() - t0) / 0.05) + 4)
+        t0 = time.time()
+        key("KEYCODE_VOLUME_DOWN", split + 2)
+        time.sleep(1.5)
+        end2 = hal_power()
+        burst_down = hal_history(int((time.time() - t0) / 0.05) + 4)
+        over = []
+        if burst_up and start is not None and end is not None:
+            over.append(round(max(burst_up) - max(start, end), 2))
+        if burst_down and end is not None and end2 is not None:
+            over.append(round(max(burst_down) - max(end, end2), 2))
+        results["quick_presses_peak_over_db"] = over
+        note("quick presses: start %s, after up %s, after down %s, peak over ends %s"
+             % (start, end, end2, over))
+        results["checks"]["no_jump_on_quick_presses"] = len(over) == 2 and max(over) <= 1.0
 
     # The panel, shown right after a press
     key("KEYCODE_VOLUME_UP")
@@ -375,6 +427,34 @@ def main():
     results["checks"]["panel_hides"] = "Fine Volume panel" not in sh("dumpsys window windows")
 
     results["rows"] = rows
+    results["down_rows"] = down_rows
+    # Going down is as fine as going up: every press down is quieter
+    dh = [r for r in down_rows if r.get("hal_db") is not None]
+    falls = [round(a["hal_db"] - b["hal_db"], 2) for a, b in zip(dh, dh[1:])
+             if b["level"] == a["level"] - 1]
+    results["falls_db"] = falls
+    results["checks"]["each_step_quieter_going_down"] = bool(falls) and min(falls) >= 0.2
+    # The same level sounds the same whichever way it was reached
+    up_at = {r["level"]: r["hal_db"] for r in rows if r.get("hal_db") is not None}
+    diffs = [round(r["hal_db"] - up_at[r["level"]], 2) for r in dh if r["level"] in up_at]
+    results["up_down_diffs_db"] = diffs
+    results["checks"]["same_loudness_up_and_down"] = bool(diffs) and max(abs(d) for d in diffs) <= 1.0
+    # No press makes the sound jump above both where it was and where it ends up
+    peaks = [r["peak_over_db"] for r in rows + down_rows if "peak_over_db" in r]
+    results["peaks_over_db"] = peaks
+    results["checks"]["no_jump_during_a_press"] = (
+        len(peaks) >= len(rows) + len(down_rows) - 2 and max(peaks) <= 1.0)
+    # Where the phone's own step changed, the sound faded down around it (the fix for the
+    # clicks); count how often the step changed
+    seq = rows + down_rows
+    changes = [b for a, b in zip(seq, seq[1:]) if b["step"] != a["step"] and abs(b["level"] - a["level"]) == 1]
+    results["step_changes"] = len(changes)
+    results["step_change_dips_db"] = [b.get("dip_db") for b in changes]
+    results["checks"]["fades_around_step_changes"] = bool(changes) and all(
+        (b.get("dip_db") or 0) >= 8 for b in changes)
+    dips = [r["dip_db"] for r in rows + down_rows if "dip_db" in r]
+    results["dips_db"] = dips
+    note("largest jump above during a press %.2f dB, largest dip %.2f dB" % (max(peaks or [0]), max(dips or [0])))
     # Every press during the walk went to Fine Volume, none on to the phone's own volume
     leaked = media_key_lines()[media_mark:]
     note("presses passed on to the phone during the walk: %d" % len(leaked))
@@ -404,9 +484,10 @@ def main():
     note("meter sessions: %s" % meter_sessions)
     results["checks"]["found_playing_app"] = any(
         ("found playing session %s" % m) in log for m in meter_sessions)
-    full = {r["step"]: r["hal_db"] for r in hal_rows if abs(r["cut_db"]) < 0.05}
+    both = hal_rows + [r for r in down_rows if r.get("hal_db") is not None]
+    full = {r["step"]: r["hal_db"] for r in both if abs(r["cut_db"]) < 0.05}
     errors = []
-    for r in hal_rows:
+    for r in both:
         if r["cut_db"] < -0.5 and r["step"] in full and r["level"] > 3:
             errors.append(round((r["hal_db"] - full[r["step"]]) - r["cut_db"], 2))
     results["cut_errors_db"] = errors

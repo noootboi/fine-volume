@@ -23,8 +23,9 @@ import java.util.Set;
  *
  * Android can't change how many media steps the phone has without root, so the app keeps
  * the stock steps and adds levels between them: it sets the stock step just above the
- * wanted loudness and lowers the sound by the difference with an audio effect. At an exact
- * stock step the effect is switched off, so nothing extra runs.
+ * wanted loudness and lowers the sound by the difference with an audio effect. The effect
+ * stays on (at 0 dB on an exact stock step), because switching it on and off can move the
+ * music between outputs on some phones, which pops.
  *
  * Changes run on the app's own "fine-volume" thread.
  *
@@ -58,7 +59,7 @@ final class VolumeEngine {
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
     /** Volume changes run here, so a button press is answered at once even if the audio
      *  system is slow (Android passes the press on to the phone if an answer takes too long). */
-    private android.os.Handler worker;
+    private volatile android.os.Handler worker;
 
     private volatile int level = -1;
     /** The stock step this app last set, so its own change isn't mistaken for someone else's. */
@@ -162,7 +163,9 @@ final class VolumeEngine {
      */
     synchronized float[] curve() {
         int max = stockMax();
-        float[] c = readCurve(outputType(), max);
+        int out = outputType();
+        float[] c = readCurve(out, max);
+        volumeAtDevice = c == null && out != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
         if (c == null) c = readCurve(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, max);
         if (c == null) {
             c = new float[max + 1];
@@ -227,11 +230,11 @@ final class VolumeEngine {
     /** force: re-match even if the current level looks right (used when the step moved). */
     private synchronized void resync(boolean force) {
         int idx = stockIndex();
-        if (!force && level >= 0 && indexFor(level) == idx) return;
+        if (!force && level >= 0 && fits(level, idx)) return;
         int saved = Prefs.level(ctx);
-        level = (active && saved >= 0 && indexFor(saved) == idx) ? saved : idx * split();
+        level = (active && saved >= 0 && fits(saved, idx)) ? saved : idx * split();
         expectedIndex = idx;
-        applyAttenuation(active ? attenuationFor(level, idx, curve()) : 0f);
+        rampTo(active ? attenuationFor(level, idx, curve()) : 0f, RAMP_STEP_DB);
         notifyListeners();
     }
 
@@ -242,13 +245,13 @@ final class VolumeEngine {
         expectedIndex = newIndex;
         level = newIndex * split();
         Prefs.setLevel(ctx, level);
-        applyAttenuation(0f);
+        rampTo(0f, RAMP_STEP_DB);
         notifyListeners();
     }
 
     synchronized void step(int delta) {
         int cur = level();
-        if (indexFor(cur) != stockIndex()) {
+        if (!fits(cur, stockIndex())) {
             // The phone's step moved without this app (for example a new output device)
             // (level is never set to -1 here, so the panel can keep reading it meanwhile)
             resync(true);
@@ -262,7 +265,7 @@ final class VolumeEngine {
         if (newLevel < 0) newLevel = 0;
         if (newLevel > total) newLevel = total;
         int oldIdx = stockIndex();
-        int idx = indexFor(newLevel);
+        int idx = active ? planIndex(newLevel, oldIdx) : indexFor(newLevel);
         float atten = active ? attenuationFor(newLevel, idx, curve()) : 0f;
         if (!active) {
             // Without the effect only stock steps are possible
@@ -270,19 +273,73 @@ final class VolumeEngine {
         }
         level = newLevel;
         expectedIndex = idx;
-        // Quieten first, then get louder, so no step ever blips up on the way
-        if (idx > oldIdx) {
-            applyAttenuation(atten);
-            setStockIndex(idx);
+        if (idx == oldIdx) {
+            rampTo(atten, RAMP_STEP_DB);
         } else {
-            setStockIndex(idx);
-            applyAttenuation(atten);
+            changeStep(idx, atten);
         }
         Prefs.setLevel(ctx, level);
         Log.i(TAG, String.format(java.util.Locale.US,
                 "level=%d/%d step=%d cut=%.2fdB phoneStep=%d split=%d max=%d",
                 level, total, idx, atten, stockIndex(), split(), stockMax()));
         notifyListeners();
+    }
+
+    /**
+     * Moves the phone's own step, then sets the cut for the new level. Never lets the sound
+     * jump up on the way: the cut lands before the step rises, and the step drops before
+     * the cut eases.
+     */
+    private synchronized void changeStep(int idx, float atten) {
+        boolean up = idx > stockIndex();
+        long settle = settleMs();
+        if (hasTrackEffects() && !volumeAtDevice) {
+            // With an effect on the music app's own sound, Android applies a change of the
+            // phone's step in one go instead of easing it in, which clicks. Fade the music
+            // down for a moment so the change happens quietly, then fade back in.
+            Log.i(TAG, "fading through a change of the phone's step");
+            rampTo(Math.min(attenuation, atten) - DUCK_DB, DUCK_RAMP_DB);
+            pauseForPhone(DUCK_HOLD_MS);
+            setStockIndex(idx);
+            pauseForPhone(settle);
+            rampTo(atten, DUCK_RAMP_DB);
+        } else if (up) {
+            rampTo(atten, RAMP_STEP_DB);
+            pauseForPhone(settle);
+            setStockIndex(idx);
+        } else {
+            setStockIndex(idx);
+            pauseForPhone(settle);
+            rampTo(atten, RAMP_STEP_DB);
+        }
+    }
+
+    /** Whether an effect sits on a playing app's own sound (not just the shared output). */
+    private synchronized boolean hasTrackEffects() {
+        return playingCovered || !sessionEffects.isEmpty();
+    }
+
+    /**
+     * How many steps above the lowest usable one the phone's step may stay. When the cut
+     * reaches the music app itself, the step moves half as often (each move needs a fade);
+     * otherwise it stays as close as possible, so an app the cut misses is never much louder.
+     */
+    private int slack() {
+        return hasTrackEffects() ? 1 : 0;
+    }
+
+    /** Whether the phone's step idx can play fine level lvl with a cut of 0 dB or less. */
+    boolean fits(int lvl, int idx) {
+        int lo = indexFor(lvl);
+        return idx >= lo && idx <= Math.min(stockMax(), lo + slack());
+    }
+
+    /** The phone's step for lvl: the current one if it fits, else one that leaves room. */
+    private int planIndex(int lvl, int cur) {
+        if (fits(lvl, cur)) return cur;
+        int lo = indexFor(lvl);
+        if (cur < lo) return Math.min(stockMax(), lo + slack());
+        return lo;
     }
 
     /** Re-reads the split after it changes, keeping about the same loudness. */
@@ -346,7 +403,7 @@ final class VolumeEngine {
         if (worker != null) worker.removeCallbacksAndMessages(RETRY_TOKEN);
         if (scanner != null) scanner.removeCallbacksAndMessages(SCAN_TOKEN);
         unwatchPlayback();
-        applyAttenuation(0f);
+        rampTo(0f, RAMP_STEP_DB);
         releaseEffects();
         effectStatus = "Off";
         notifyListeners();
@@ -486,6 +543,7 @@ final class VolumeEngine {
                 if (foundEffects.containsKey(id)) continue;
                 AudioEffect e = createGain(id);
                 if (e == null) continue;
+                rampIn(e, attenuation);
                 foundEffects.put(id, e);
                 changed = true;
                 Log.i(TAG, "found playing session " + id);
@@ -498,6 +556,8 @@ final class VolumeEngine {
             }
             if (!changed) return;
             applyAttenuation(attenuation);
+            // Without a cut on the playing app, the phone's step goes back to the closest one
+            if (level >= 0 && !fits(level, stockIndex())) setLevel(level);
             updateGlobalStatus();
         }
         notifyListeners();
@@ -593,6 +653,68 @@ final class VolumeEngine {
     }
     private long lastPressRetry;
 
+    /** How long the phone takes to apply a new step of its own, with some room. */
+    private static final long STEP_SETTLE_MS = 90;
+    /** The same when the headphones do the volume themselves (Bluetooth absolute volume). */
+    private static final long DEVICE_SETTLE_MS = 250;
+    /** Largest gain change in one go; bigger changes are eased in so they don't click. */
+    private static final float RAMP_STEP_DB = 0.5f;
+    private static final long RAMP_TICK_MS = 10;
+    private static final int RAMP_MAX_TICKS = 8;
+    /** The fade around a change of the phone's own step. */
+    private static final float DUCK_DB = 30f;
+    private static final float DUCK_RAMP_DB = 5f;
+    private static final long DUCK_HOLD_MS = 40;
+
+    /** True when the current output does its own volume (no usable loudness curve). */
+    private volatile boolean volumeAtDevice;
+
+    private long settleMs() {
+        return volumeAtDevice ? DEVICE_SETTLE_MS : STEP_SETTLE_MS;
+    }
+
+    private boolean onWorker() {
+        return android.os.Looper.myLooper() != android.os.Looper.getMainLooper();
+    }
+
+    private void pauseForPhone(long ms) {
+        if (onWorker()) android.os.SystemClock.sleep(ms);
+    }
+
+    /**
+     * Moves the cut to db in steps of at most stepDb (up to 8, 10 ms apart, so each lands
+     * in its own slice of sound), then sets it exactly.
+     */
+    private synchronized void rampTo(float db, float stepDb) {
+        float from = attenuation;
+        float diff = db - from;
+        int n = (int) Math.min(RAMP_MAX_TICKS, Math.ceil(Math.abs(diff) / stepDb));
+        if (onWorker() && n > 1) {
+            for (int i = 1; i < n; i++) {
+                setAllGains(from + diff * i / n);
+                android.os.SystemClock.sleep(RAMP_TICK_MS);
+            }
+        }
+        applyAttenuation(db);
+    }
+
+    /** Eases a newly attached effect in from 0 dB, so attaching it doesn't click. */
+    private void rampIn(AudioEffect e, float db) {
+        int n = (int) Math.min(RAMP_MAX_TICKS, Math.ceil(Math.abs(db) / RAMP_STEP_DB));
+        for (int i = 1; i < n; i++) {
+            setGain(e, db * i / n);
+            android.os.SystemClock.sleep(RAMP_TICK_MS);
+        }
+        setGain(e, db);
+    }
+
+    /** Sets every effect's gain without the checks applyAttenuation does (used mid-ramp). */
+    private synchronized void setAllGains(float db) {
+        if (globalEffect != null) setGain(globalEffect, playingCovered ? 0f : db);
+        for (AudioEffect e : foundEffects.values()) setGain(e, db);
+        for (AudioEffect e : sessionEffects.values()) setGain(e, db);
+    }
+
     private synchronized void applyAttenuation(float db) {
         attenuation = db;
         long now = android.os.SystemClock.uptimeMillis();
@@ -630,7 +752,7 @@ final class VolumeEngine {
     private static AudioEffect createGain(int session) {
         try {
             DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
-                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
+                    DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION, 2,
                     false, 0, false, 0, false, 0, false).build();
             DynamicsProcessing dp = new DynamicsProcessing(PRIORITY, session, cfg);
             dp.setInputGainAllChannelsTo(0f);
@@ -655,19 +777,21 @@ final class VolumeEngine {
 
     private static void setGain(AudioEffect e, float db) {
         try {
-            boolean on = db < -0.05f;
+            float g = db < -0.05f ? db : 0f;
             if (e instanceof DynamicsProcessing) {
-                ((DynamicsProcessing) e).setInputGainAllChannelsTo(on ? db : 0f);
+                ((DynamicsProcessing) e).setInputGainAllChannelsTo(g);
             } else if (e instanceof Equalizer) {
                 Equalizer q = (Equalizer) e;
                 short[] range = q.getBandLevelRange();
-                int mb = Math.round(db * 100f);
+                int mb = Math.round(g * 100f);
                 short lvl = (short) Math.max(range[0], Math.min(0, mb));
                 short bands = q.getNumberOfBands();
-                for (short b = 0; b < bands; b++) q.setBandLevel(b, on ? lvl : 0);
+                for (short b = 0; b < bands; b++) q.setBandLevel(b, lvl);
             }
-            // At an exact stock step nothing extra runs
-            e.setEnabled(on);
+            // The effect stays on, at 0 dB on the phone's own steps. Switching it on and off
+            // makes some phones move the music to another output, which pops and lets a
+            // full step through for a moment.
+            if (!e.getEnabled()) e.setEnabled(true);
         } catch (RuntimeException ex) {
             Log.w(TAG, "effect change failed: " + ex);
         }
@@ -714,8 +838,10 @@ final class VolumeEngine {
      * Runs a change on the app's own volume thread. Changes never run on the main thread,
      * which must stay free to answer button presses at once.
      */
+    private final Object workerLock = new Object();
+
     void later(Runnable r) {
-        synchronized (this) {
+        synchronized (workerLock) {
             if (worker == null) {
                 android.os.HandlerThread t = new android.os.HandlerThread("fine-volume");
                 t.start();

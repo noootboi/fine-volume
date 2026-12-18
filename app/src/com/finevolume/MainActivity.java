@@ -339,8 +339,8 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         text(col, "How it works", 18, true);
         text(col, "Android can't change the number of volume steps without root. Fine Volume "
                 + "sets your phone's own step just above the level you choose, then lowers the "
-                + "sound by the difference. At your phone's own steps it switches its sound "
-                + "effect off, so nothing extra runs. It never goes louder than your phone's "
+                + "sound by the difference, easing each change in so it doesn't click. It never "
+                + "goes louder than your phone's "
                 + "maximum. It has no internet access.", 14, false);
         return scroll;
     }
