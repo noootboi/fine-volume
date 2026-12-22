@@ -16,7 +16,6 @@ import android.provider.Settings;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
-import android.media.audiofx.AudioEffect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -78,20 +77,9 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
     private final ContentObserver settingsObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
         @Override
         public void onChange(boolean selfChange, Uri uri) {
-            if (uri != null && !uri.toString().contains("volume")) return;
+            // Only the media volume settings matter (they're named volume_music...)
+            if (uri != null && !uri.toString().contains("volume_music")) return;
             engine.checkOutsideChange();
-        }
-    };
-
-    private final BroadcastReceiver sessionReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            int session = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1);
-            if (AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION.equals(intent.getAction())) {
-                engine.addSessionAsync(session);
-            } else {
-                engine.removeSessionAsync(session);
-            }
         }
     };
 
@@ -110,7 +98,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
     private final Runnable resync = new Runnable() {
         @Override
         public void run() {
-            engine.syncLater();
+            engine.outputChangedAsync();
         }
     };
 
@@ -165,12 +153,8 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
     private void register() {
         if (registered) return;
         registered = true;
-        // Both come from other apps or the system, so the receivers must be open to them
+        // It comes from the system, so the receiver must be open to it
         registerReceiver(volumeReceiver, new IntentFilter(VOLUME_CHANGED), Context.RECEIVER_EXPORTED);
-        IntentFilter f = new IntentFilter();
-        f.addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
-        f.addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
-        registerReceiver(sessionReceiver, f, Context.RECEIVER_EXPORTED);
         AudioManager am = getSystemService(AudioManager.class);
         am.registerAudioDeviceCallback(deviceCallback, handler);
         getContentResolver().registerContentObserver(Settings.System.CONTENT_URI, true, settingsObserver);
@@ -182,7 +166,6 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
         handler.removeCallbacksAndMessages(null);
         if (registered) {
             unregisterReceiver(volumeReceiver);
-            unregisterReceiver(sessionReceiver);
             getSystemService(AudioManager.class).unregisterAudioDeviceCallback(deviceCallback);
             getContentResolver().unregisterContentObserver(settingsObserver);
             registered = false;

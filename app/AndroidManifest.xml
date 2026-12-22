@@ -12,11 +12,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Optional, granted once from a computer with ADB: lets the app see which apps are
-         playing, so it can put the cut on each app's own sound -->
-    <uses-permission android:name="android.permission.DUMP" />
-    <!-- Lets the app ask Shizuku, if you use it, to grant DUMP without a computer -->
-    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <!-- No internet permission: the app never goes online -->
 
     <application
@@ -25,16 +20,6 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
-
-        <!-- Shizuku client support (only used if you choose the Shizuku button) -->
-        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="com.finevolume.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <activity
             android:name=".MainActivity"

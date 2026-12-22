@@ -77,6 +77,16 @@ YouTube, don't).
   stock step it sets.
 - Outside volume changes (the phone's own panel, a headset button) move to that stock step.
 
+## How the code is laid out
+
+- `LevelMath.java`: all the arithmetic (levels, steps, gains, crossing a step change), with
+  no Android code; tested on its own by `ci/test/com/finevolume/LevelMathTest.java`.
+- `GainEffect.java`: the one system-wide gain effect, and the fallbacks when another app
+  holds the gain effect.
+- `VolumeEngine.java`: the phone's step and the gain, on one background thread.
+- `KeyService.java`: the volume buttons and the panel. `VolumeService.java`: the quiet
+  foreground service. `MainActivity.java`: the settings screen.
+
 ## Building
 
 `ci/build.sh` builds the APK with the Android SDK's own tools (aapt2, d8, apksigner), no

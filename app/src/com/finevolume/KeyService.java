@@ -136,7 +136,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         }
 
         // Answer straight away; the volume change and the panel follow a moment later
-        engine.stepAsync(up ? 1 : -1);
+        engine.pressAsync(up ? 1 : -1);
         if (up) consumedUp = true;
         else consumedDown = true;
         startRepeat(up);
@@ -157,7 +157,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
                 boolean held = up ? consumedUp : consumedDown;
                 if (!held || android.os.SystemClock.uptimeMillis() - started > MAX_HOLD_MS) return;
                 if (!shouldHandle()) return;
-                engine.stepAsync(up ? 1 : -1);
+                engine.pressAsync(up ? 1 : -1);
                 showPanelSoon();
                 handler.postDelayed(this, REPEAT_EVERY_MS);
             }

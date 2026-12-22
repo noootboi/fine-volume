@@ -56,6 +56,14 @@ jobs:
             echo "Made a new signing key"
           fi
 
+      # The arithmetic (levels, steps, gains, step crossings) on its own, before any build
+      - name: Test the level math
+        if: github.event_name != 'schedule'
+        run: |
+          mkdir -p /tmp/lm
+          javac -d /tmp/lm app/src/com/finevolume/LevelMath.java ci/test/com/finevolume/LevelMathTest.java
+          java -cp /tmp/lm com.finevolume.LevelMathTest
+
       - name: Build the app and the test meter
         if: github.event_name != 'schedule'
         run: |
@@ -140,17 +148,19 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           sleep 20
 
-      - name: Download the Shizuku app for the Shizuku button test
+      # The current release, to measure this build's speed and battery use against it
+      - name: Download the previous release
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release download -R RikkaApps/Shizuku --pattern '*.apk' --dir shizuku
-          gh release view -R RikkaApps/Shizuku --json tagName --jq .tagName
-          sha256sum shizuku/*.apk
+          mkdir -p prev
+          gh release download --pattern 'fine-volume-*.apk' --dir prev
+          ls -l prev
 
       - name: Test Fine Volume on the emulator
-        run: python3 -I ci/emulator_test.py test-results "$(ls apks/fine-volume-*.apk)" apks/meter.apk "$(ls shizuku/*.apk 2>/dev/null | head -1)"
+        run: python3 -I ci/emulator_test.py test-results "$(ls apks/fine-volume-*.apk)" apks/meter.apk "$(ls prev/*.apk 2>/dev/null | head -1)"
 
       - name: Check the results
         run: python3 -I ci/check_results.py test-results/results.json

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs Fine Volume on an emulator and checks each fine step with a loudness meter.
 
-Usage: emulator_test.py OUT_DIR fine-volume.apk meter.apk [shizuku.apk]
+Usage: emulator_test.py OUT_DIR fine-volume.apk meter.apk [previous-release.apk]
 
 The meter app plays a steady tone in the foreground (like a music app) and logs the
 loudness of the phone's whole sound output. Fine Volume stays in the background, as it
@@ -19,8 +19,8 @@ import time
 OUT = sys.argv[1]
 APK = sys.argv[2]
 METER = sys.argv[3]
-SHIZUKU = sys.argv[4] if len(sys.argv) > 4 and os.path.isfile(sys.argv[4]) else None
-SHIZUKU_PKG = "moe.shizuku.privileged.api"
+# The release before this build, to measure speed and battery use against
+PREV = sys.argv[4] if len(sys.argv) > 4 and os.path.isfile(sys.argv[4]) else None
 PKG = "com.finevolume"
 METER_PKG = "com.finevolume.meter"
 os.makedirs(OUT, exist_ok=True)
@@ -138,6 +138,8 @@ UINPUT = {"proc": None}
 def uinput_start():
     """A virtual button device. Its presses go through the same path as the phone's own
     volume buttons (kernel, input reader, accessibility filter), unlike 'input keyevent'."""
+    if UINPUT.get("proc") is not None:
+        return
     p = subprocess.Popen(["adb", "shell", "uinput", "-"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     UINPUT["proc"] = p
@@ -204,6 +206,9 @@ def open_app():
     ui = ui_dump()
     if "What's new" in ui or "What&apos;s new" in ui:
         RESULTS_REF["whats_new_seen"] = True
+        t = re.findall(r'text="(What(?:\'|&apos;)s new in Fine Volume[^"]*)"', ui)
+        if t:
+            RESULTS_REF["whats_new_title"] = t[0]
         m = re.search(r'text="OK"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui, re.I)
         if m:
             sh("input tap %d %d" % ((int(m.group(1)) + int(m.group(3))) // 2,
@@ -226,71 +231,94 @@ def press_raw(code, pattern):
         time.sleep(pause)
 
 
-def dump_granted():
-    return "android.permission.DUMP: granted=true" in sh("dumpsys package %s" % PKG)
+def app_pid():
+    out = sh("pidof %s" % PKG).strip().split()
+    return out[0] if out else None
 
 
-def shizuku_server_up():
-    return "shizuku_server" in sh("ps -A -o NAME")
-
-
-def shizuku_test():
-    """Gives Fine Volume the DUMP permission with its Shizuku button, as the phone would."""
-    if not SHIZUKU:
-        note("Shizuku app not downloaded; Shizuku test skipped")
+def cpu_ms(pid):
+    """CPU time the app's process has used so far, in ms (user + system)."""
+    st = sh("cat /proc/%s/stat" % pid)
+    if ")" not in st:
         return None
-    note("Shizuku install: " + adb("install", "-r", "-g", SHIZUKU, timeout=300).strip())
-    sh("pm revoke %s android.permission.DUMP" % PKG)
-    note("DUMP before Shizuku: %s" % dump_granted())
-    # Start Shizuku the way its own "Start via ADB" command does
-    sh("monkey -p %s -c android.intent.category.LAUNCHER 1" % SHIZUKU_PKG)
-    time.sleep(6)
-    screenshot("s1-shizuku-app.png")
-    apk_dir = os.path.dirname(sh("pm path %s" % SHIZUKU_PKG).strip().splitlines()[0].replace("package:", ""))
-    starters = [l.strip() for l in sh("ls %s/lib/*/libshizuku.so 2>/dev/null" % apk_dir).splitlines() if l.strip()]
-    starters.append("sh /storage/emulated/0/Android/data/%s/start.sh" % SHIZUKU_PKG)
-    out = ""
-    for cmd in starters:
-        try:
-            # The starter forks the server; send its output to a file so adb doesn't wait on it
-            sh("%s </dev/null >/data/local/tmp/shizuku-start.log 2>&1" % cmd, timeout=60)
-        except subprocess.TimeoutExpired:
-            out += "(timed out)\n"
-        out += "$ %s\n%s\n" % (cmd, sh("cat /data/local/tmp/shizuku-start.log"))
-        time.sleep(3)
-        if shizuku_server_up():
-            break
-    save("shizuku-start.txt", out)
-    up = shizuku_server_up()
-    note("Shizuku server running: %s" % up)
-    if not up:
-        return False
-    sh("am force-stop %s" % SHIZUKU_PKG)
-    open_app()
-    time.sleep(1)
-    tapped = tap_text("Turn on with Shizuku")
-    note("Shizuku button tapped: %s" % bool(tapped))
-    time.sleep(4)
-    screenshot("s2-shizuku-ask.png")
-    allow = None
-    for _ in range(3):
-        allow = tap_text("Allow all the time|ALLOW ALL THE TIME|Allow|ALLOW", scrolls=0)
-        if allow:
-            break
-        time.sleep(2)
-    note("Shizuku permission answer tapped: %s" % allow)
-    granted = False
-    for _ in range(10):
+    f = st.rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) * 10
+
+
+def log_time(line):
+    m = re.match(r"\d\d-\d\d (\d\d):(\d\d):(\d\d)\.(\d\d\d)", line)
+    if not m:
+        return None
+    h, mi, sec, ms = (int(x) for x in m.groups())
+    return ((h * 60 + mi) * 60 + sec) * 1000 + ms
+
+
+def enable_buttons():
+    """Turns on the volume buttons service, as a person does in Accessibility."""
+    note("restricted settings: " + sh("appops set %s ACCESS_RESTRICTED_SETTINGS allow 2>&1" % PKG).strip())
+    connected = False
+    for attempt in range(3):
+        mark = logcat_len()
+        sh("settings put secure enabled_accessibility_services ''")
         time.sleep(1)
-        granted = dump_granted()
-        if granted:
+        sh("settings put secure accessibility_enabled 1")
+        sh("settings put secure enabled_accessibility_services %s/%s.KeyService" % (PKG, PKG))
+        for _ in range(10):
+            time.sleep(1)
+            if any("volume buttons connected" in l for l in logcat_since(mark)):
+                connected = True
+                break
+        if connected:
             break
+    return connected
+
+
+def bench(label):
+    """Speed and battery use with music playing: how long each press takes to finish, the
+    app's CPU time per press and while idle, and its memory."""
+    pid = app_pid()
+    if not pid:
+        note("bench %s: app not running" % label)
+        return None
+    st = last_level()
+    total = st[1] if st else 105
+    per = st[5] if st else 5
+    key("KEYCODE_VOLUME_DOWN", total // per + 2)
     time.sleep(2)
-    screenshot("s3-shizuku-done.png")
-    save("ui-shizuku.xml", ui_dump())
-    msg = re.findall(r'text="((?:Done\.|Shizuku)[^"]*)"', ui_dump())
-    note("Fine Volume says: %s" % msg)
-    return granted
+    mark = logcat_len()
+    c0 = cpu_ms(pid)
+    for d in ["UP"] * 10 + ["DOWN"] * 10:
+        key("KEYCODE_VOLUME_" + d)
+        time.sleep(0.7)
+    time.sleep(1.5)
+    c1 = cpu_ms(pid)
+    lines = logcat_since(mark)
+    lat = []
+    pending = None
+    for l in lines:
+        if " key volume" in l and " pressed" in l and "ignored" not in l:
+            pending = log_time(l)
+        elif "level=" in l and pending is not None:
+            t = log_time(l)
+            if t is not None:
+                lat.append(t - pending)
+            pending = None
+    # Idle: music keeps playing, nobody presses anything
+    i0 = cpu_ms(pid)
+    time.sleep(30)
+    i1 = cpu_ms(pid)
+    mem = re.findall(r"TOTAL PSS:\s*(\d+)", sh("dumpsys meminfo %s" % PKG))
+    if not mem:
+        mem = re.findall(r"TOTAL\s+(\d+)", sh("dumpsys meminfo %s" % PKG))
+    lat.sort()
+    r = {"presses_timed": len(lat),
+         "press_ms_median": lat[len(lat) // 2] if lat else None,
+         "press_ms_max": lat[-1] if lat else None,
+         "cpu_ms_for_20_presses": (c1 - c0) if c0 is not None and c1 is not None else None,
+         "cpu_ms_idle_30s": (i1 - i0) if i0 is not None and i1 is not None else None,
+         "memory_kb": int(mem[0]) if mem else None}
+    note("bench %s: %s" % (label, r))
+    return r
 
 
 def main():
@@ -298,28 +326,41 @@ def main():
     sh("settings put global package_verifier_enable 0")
     note("Android " + sh("getprop ro.build.version.release").strip()
          + " (API " + sh("getprop ro.build.version.sdk").strip() + ")")
-    adb("install", "-r", "-g", APK, check=True)
     adb("install", "-r", "-g", METER, check=True)
     sh("pm grant %s android.permission.RECORD_AUDIO" % METER_PKG)
+    # Android 17's background audio rules, strictest setting
+    hard = sh("cmd audio set-enable-hardening enable 2>&1")
+    note("audio hardening: " + (hard.strip() or "enabled"))
+
+    # The release before this build, measured the same way, to compare speed and battery use
+    prev = None
+    if PREV:
+        adb("install", "-r", "-g", PREV, check=True)
+        sh("pm grant %s android.permission.POST_NOTIFICATIONS" % PKG)
+        note("previous release: %s (%d bytes)" % (os.path.basename(PREV), os.path.getsize(PREV)))
+        open_app()
+        time.sleep(4)
+        if enable_buttons():
+            sh("am start -W -n %s/.MeterActivity" % METER_PKG)
+            time.sleep(4)
+            uinput_start()
+            prev = bench("previous")
+        sh("am force-stop %s" % METER_PKG)
+        results["bench_previous"] = prev
+        results["apk_bytes_previous"] = os.path.getsize(PREV)
+
+    adb("install", "-r", "-g", APK, check=True)
+    RESULTS_REF.clear()
     sh("pm grant %s android.permission.POST_NOTIFICATIONS" % PKG)
-    # The one-time permission that lets the app find each playing app's sound session,
-    # first through the app's own Shizuku button, then (whatever happened) with pm grant
-    # Finding each playing app (and so Shizuku) is no longer used: the system-wide gain
-    # covers every app
-    note("Shizuku step not used any more")
-    results["checks"]["no_crash_after_shizuku"] = PKG not in adb("logcat", "-d", "-b", "crash")
+    results["apk_bytes"] = os.path.getsize(APK)
+    results["checks"]["no_crash_at_install"] = PKG not in adb("logcat", "-d", "-b", "crash")
     sh("input keyevent KEYCODE_HOME")
-    note("DUMP grant: " + (sh("pm grant %s android.permission.DUMP 2>&1" % PKG).strip() or "ok"))
     vname = re.findall(r"versionName=(\S+)", sh("dumpsys package %s" % PKG))
     note("installed version: %s" % vname)
     results["checks"]["real_version_number"] = bool(vname) and vname[0] != "1.0"
     perms = sh("dumpsys package %s | grep -i permission" % PKG)
     save("permissions.txt", perms)
     results["checks"]["no_internet_permission"] = "android.permission.INTERNET" not in perms
-
-    # Android 17's background audio rules, strictest setting
-    hard = sh("cmd audio set-enable-hardening enable 2>&1")
-    note("audio hardening: " + (hard.strip() or "enabled"))
 
     adb("logcat", "-c")
     open_app()
@@ -330,21 +371,7 @@ def main():
     results["checks"]["service_foreground"] = "isForeground=true" in services
 
     # Volume buttons on (the setting a person turns on in Accessibility)
-    # "Allow restricted settings" is the step a person takes in App info for a sideloaded app
-    note("restricted settings: " + sh("appops set %s ACCESS_RESTRICTED_SETTINGS allow 2>&1" % PKG).strip())
-    connected = False
-    for attempt in range(3):
-        sh("settings put secure accessibility_enabled 1")
-        sh("settings put secure enabled_accessibility_services %s/%s.KeyService" % (PKG, PKG))
-        for _ in range(10):
-            time.sleep(1)
-            if "volume buttons connected" in sh("logcat -d -s FineVolume:I"):
-                connected = True
-                break
-        if connected:
-            break
-        sh("settings put secure enabled_accessibility_services ''")
-        time.sleep(2)
+    connected = enable_buttons()
     save("accessibility.txt", sh("dumpsys accessibility"))
     note("volume buttons service connected: %s" % connected)
     results["checks"]["buttons_service_connected"] = connected
@@ -555,11 +582,6 @@ def main():
     # this mode), and the sound isn't lowered twice: each in-between level is as much
     # quieter than the full stock step as the app says
     log = sh("logcat -d -s FineVolume:I")
-    meter_sessions = re.findall(r"package:%s .*? session:(\d+)" % re.escape(METER_PKG),
-                                sh("dumpsys audio"))
-    note("meter sessions: %s" % meter_sessions)
-    results["checks"]["found_playing_app"] = any(
-        re.search(r"found (playing|paused|announced) session %s\b" % m, log) for m in meter_sessions)
     both = hal_rows + [r for r in down_rows if r.get("hal_db") is not None]
     # Two levels on the same phone step differ at the speaker by exactly the difference
     # in the cut the app says it applied
@@ -584,6 +606,19 @@ def main():
         if phone_music_index() != n:
             sh("media volume --stream 3 --set %d" % n)
         return phone_music_index() == n
+
+    # Speed and battery use of this build, measured as the previous release was
+    sh("am start -W -n %s/.MeterActivity" % METER_PKG)
+    time.sleep(3)
+    now = bench("this build")
+    results["bench_this_build"] = now
+    if prev and now and all(v is not None for v in list(prev.values()) + list(now.values())):
+        results["checks"]["not_slower_than_previous"] = (
+            now["press_ms_median"] <= prev["press_ms_median"] * 1.1 + 10)
+        results["checks"]["not_heavier_than_previous"] = (
+            now["cpu_ms_for_20_presses"] <= prev["cpu_ms_for_20_presses"] * 1.15 + 30
+            and now["cpu_ms_idle_30s"] <= prev["cpu_ms_idle_30s"] * 1.15 + 30)
+        results["checks"]["smaller_app"] = results["apk_bytes"] <= results["apk_bytes_previous"]
 
     # The phone nudges the step right after the app moved it (Bluetooth headphones
     # reporting their volume back): the fine level must stay, not jump to a stock step.
@@ -677,43 +712,10 @@ def main():
     m = re.search(r"report copied, (\d+) characters", copied[-1]) if copied else None
     results["checks"]["report_copies"] = (bool(m) and int(m.group(1)) > 500
                                           and "enabled=true" in copied[-1])
-    results["checks"]["whats_new_shown"] = bool(RESULTS_REF.get("whats_new_seen"))
+    title = RESULTS_REF.get("whats_new_title", "")
+    note("what's new title: %r" % title)
+    results["checks"]["whats_new_shown"] = bool(RESULTS_REF.get("whats_new_seen")) and bool(vname) and vname[0] in title
     screenshot("4-report.png")
-
-    # Per-app mode: switch it in the app, then the meter asks for effects on its session
-    open_app()
-    time.sleep(1)
-    sh("uiautomator dump /sdcard/ui.xml")
-    ui = sh("cat /sdcard/ui.xml")
-    save("ui-main.xml", ui)
-    tapped = False
-    for _ in range(4):
-        m = re.search(r'text="Only music apps[^"]*"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui)
-        if m:
-            x = (int(m.group(1)) + int(m.group(3))) // 2
-            y = (int(m.group(2)) + int(m.group(4))) // 2
-            sh("input tap %d %d" % (x, y))
-            tapped = True
-            break
-        sh("input swipe 12 1600 12 600 300")
-        time.sleep(1)
-        sh("uiautomator dump /sdcard/ui.xml")
-        ui = sh("cat /sdcard/ui.xml")
-    time.sleep(2)
-    screenshot("3-app-per-app-mode.png")
-    note("per-app option tapped: %s" % tapped)
-    per_rows = []
-    if tapped:
-        sh("am start -W -n %s/.MeterActivity" % METER_PKG)
-        time.sleep(4)
-        cur = last_level()
-        if cur:
-            per_rows = walk("per-app", 5)
-    results["per_app_rows"] = per_rows
-    pr = [r for r in per_rows if r.get("hal_db") is not None]
-    per_rises = [round(b["hal_db"] - a["hal_db"], 2) for a, b in zip(pr, pr[1:]) if b["level"] == a["level"] + per]
-    results["per_app_rises_db"] = per_rises
-    results["checks"]["per_app_each_step_louder"] = bool(per_rises) and min(per_rises) >= 0.3
 
     save("audio_flinger.txt", sh("dumpsys media.audio_flinger"))
     audio = sh("dumpsys audio")
