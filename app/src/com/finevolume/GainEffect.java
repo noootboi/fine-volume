@@ -126,6 +126,11 @@ final class GainEffect {
         }
     }
 
+    /** The next change checks that the effect is still on (another app may switch it off). */
+    void checkSoon() {
+        setsSinceCheck = 0;
+    }
+
     /** Sets the gain, in dB (0 or less). Skips repeats, and does nothing without control. */
     void set(float db) {
         float g = db < -0.05f ? db : 0f;

@@ -103,6 +103,7 @@ public class VolumeService extends Service implements VolumeEngine.Listener {
     };
 
     private void resyncSoon() {
+        engine.outputMayChangeAsync();
         handler.removeCallbacks(resync);
         handler.postDelayed(resync, 1500);
     }

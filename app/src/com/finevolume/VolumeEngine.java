@@ -189,8 +189,13 @@ final class VolumeEngine {
                 int cur = active ? level() : Math.max(0, Prefs.level(ctx));
                 Prefs.setSteps(ctx, newTotal, newPerPress);
                 int lvl = LevelMath.rescale(cur, oldTotal, total(), perPress());
-                if (active) setLevel(lvl);
-                else Prefs.setLevel(ctx, lvl);
+                if (active) {
+                    setLevel(lvl);
+                } else {
+                    Prefs.setLevel(ctx, lvl);
+                    level = math().levelAtOrBelow(stockIndex());
+                    notifyListeners();
+                }
             }
         });
     }
@@ -225,6 +230,16 @@ final class VolumeEngine {
         });
     }
 
+    /** A device came or went: the next press looks up the output again at once. */
+    void outputMayChangeAsync() {
+        worker.post(new Runnable() {
+            @Override
+            public void run() {
+                outputCheckedAt = 0;
+            }
+        });
+    }
+
     /** Headphones or a speaker came or went: the loudness of each step may be different. */
     void outputChangedAsync() {
         worker.post(new Runnable() {
@@ -232,11 +247,25 @@ final class VolumeEngine {
             public void run() {
                 if (!active) return;
                 curve = null;
-                int idx = stockIndex();
-                if (idx != expectedStep) outsideChange(idx);
-                else setLevel(level());
+                resyncOutput();
+                // The route can switch a moment after the device appears: look once more
+                worker.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (active && currentOutput() != outputType) {
+                            curve = null;
+                            resyncOutput();
+                        }
+                    }
+                }, 1500);
             }
         });
+    }
+
+    private void resyncOutput() {
+        int idx = stockIndex();
+        if (idx != expectedStep) outsideChange(idx);
+        else setLevel(level());
     }
 
     void addListener(Listener l) {
@@ -313,7 +342,13 @@ final class VolumeEngine {
                         gainRefused = true;
                         float want = gain;
                         makeEffect();
-                        rampTo(want, RAMP_TICKS);
+                        GainEffect now = effect;
+                        if (now != null) {
+                            // The new effect starts uncut: cut at once, within its range,
+                            // then play the level again with that range
+                            applyGain(Math.max(want, -now.maxCutDb));
+                            setLevel(level());
+                        }
                         notifyListeners();
                     }
                 });
@@ -486,6 +521,8 @@ final class VolumeEngine {
 
     /** Moves the gain to db in even steps of the sound's level, then sets it exactly. */
     private void rampTo(float db, int maxTicks) {
+        GainEffect e = effect;
+        if (e != null) e.checkSoon();
         float from = gain;
         int n = LevelMath.rampTicks(from, db, RAMP_STEP, maxTicks);
         if (n > 1) {
