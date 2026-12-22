@@ -672,15 +672,21 @@ def main():
     # the app wants it, never counted as a separate change.
     time.sleep(2)
     own = []
-    delays = [0.0, 0.1, 0.3, 0.6, 0.9]
+    # A negative delay: the phone moves its step just before the press reaches the app
+    delays = [0.0, 0.1, -1, 0.3, 0.6]
     plan = ["UP"] * 5 + ["DOWN"] * 5 + ["UP", "DOWN"] * 3
     for i, d in enumerate(plan):
         before = last_level()
         mark = logcat_len()
-        key("KEYCODE_VOLUME_" + d)
-        time.sleep(delays[i % len(delays)])
-        sh("media volume --stream 3 --adj " + ("raise" if d == "UP" else "lower"))
-        time.sleep(2.4)
+        adj = "media volume --stream 3 --adj " + ("raise" if d == "UP" else "lower")
+        if delays[i % len(delays)] < 0:
+            sh(adj)
+            key("KEYCODE_VOLUME_" + d)
+        else:
+            key("KEYCODE_VOLUME_" + d)
+            time.sleep(delays[i % len(delays)])
+            sh(adj)
+        time.sleep(2.6)
         after = last_level()
         lines = logcat_since(mark)
         if before and after:

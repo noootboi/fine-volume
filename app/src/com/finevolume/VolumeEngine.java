@@ -45,11 +45,13 @@ final class VolumeEngine {
      * volume button press that this app took. A step change this soon after a press, in
      * the press's direction, is part of that press, not a separate change.
      */
-    private static final long KEY_ECHO_WINDOW_MS = 1500;
+    private static final long KEY_ECHO_WINDOW_MS = 2000;
     /** After a button press the phone's step is read again at these times, so its own
      *  move is undone within a moment instead of whenever Android sends a notice. */
     private static final long[] KEY_CHECKS_MS = {40, 120, 250, 450, 750, 1100, 1500};
     private static final Object KEY_CHECK = new Object();
+    /** A change that no press explains is looked at again this much later before following it. */
+    private static final long OUTSIDE_RECHECK_MS = 300;
 
     interface Listener {
         void onVolumeChanged();
@@ -100,6 +102,7 @@ final class VolumeEngine {
     private int expectedStep = -1;
     private long lastOwnStepAt;
     private boolean reasserted;
+    private boolean deferring;
     private boolean gainRefused;
     private int retries;
     private LevelMath math;
@@ -165,9 +168,12 @@ final class VolumeEngine {
      * A volume button press (not the app's own + and - buttons): one press, plus quick
      * checks for the phone moving its own step for the same press.
      */
-    void keyPressAsync(int dir) {
-        if (dir > 0) lastUpKeyAt = SystemClock.uptimeMillis();
-        else lastDownKeyAt = SystemClock.uptimeMillis();
+    void keyPressAsync(int dir, long eventTime) {
+        // The time the button was pressed, not when the app heard of it: the phone may
+        // already have moved its own step in between
+        long at = eventTime > 0 ? Math.min(eventTime, SystemClock.uptimeMillis()) : SystemClock.uptimeMillis();
+        if (dir > 0) lastUpKeyAt = at;
+        else lastDownKeyAt = at;
         pressAsync(dir);
         worker.removeCallbacksAndMessages(KEY_CHECK);
         long now = SystemClock.uptimeMillis();
@@ -481,7 +487,9 @@ final class VolumeEngine {
      */
     private boolean isKeyEcho(int idx) {
         int d = idx - expectedStep;
-        if (expectedStep < 0 || d == 0 || Math.abs(d) > 3) return false;
+        // Up to 6: while a button is held the phone may move its step several times between
+        // two checks
+        if (expectedStep < 0 || d == 0 || Math.abs(d) > 6) return false;
         long keyAt = d > 0 ? lastUpKeyAt : lastDownKeyAt;
         return keyAt != 0 && SystemClock.uptimeMillis() - keyAt < KEY_ECHO_WINDOW_MS;
     }
@@ -510,6 +518,25 @@ final class VolumeEngine {
             saveSoon();
             logState();
             notifyListeners();
+            return;
+        }
+        int d = Math.abs(idx - expectedStep);
+        if (!deferring && lvl > 0 && d >= 1 && d <= 6) {
+            // The phone may have moved its own step for a press the app hasn't heard of yet
+            // (the press reaches the app a moment after the phone): look again shortly
+            deferring = true;
+            worker.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!active) {
+                        deferring = false;
+                        return;
+                    }
+                    int now = stockIndex();
+                    if (now != expectedStep) outsideChange(now);
+                    deferring = false;
+                }
+            }, OUTSIDE_RECHECK_MS);
             return;
         }
         Diag.i("outside change to step " + idx);
