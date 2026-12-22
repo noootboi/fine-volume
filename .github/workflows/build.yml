@@ -6,6 +6,8 @@ on:
   push:
     branches:
       - claude/project-thread-z0j03j
+    paths-ignore:
+      - "docs/**"
   workflow_dispatch:
   # Weekly, only to keep the signing key in the cache (GitHub drops caches unused for 7 days).
   # Scheduled runs use the default branch, which is this branch.
