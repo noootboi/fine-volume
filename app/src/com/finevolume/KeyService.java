@@ -136,7 +136,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
         }
 
         // Answer straight away; the volume change and the panel follow a moment later
-        engine.pressAsync(up ? 1 : -1);
+        engine.keyPressAsync(up ? 1 : -1);
         if (up) consumedUp = true;
         else consumedDown = true;
         startRepeat(up);
@@ -156,8 +156,9 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
             public void run() {
                 boolean held = up ? consumedUp : consumedDown;
                 if (!held || android.os.SystemClock.uptimeMillis() - started > MAX_HOLD_MS) return;
-                if (!shouldHandle()) return;
-                engine.pressAsync(up ? 1 : -1);
+                if (!shouldHandle() || !screenOn()) return;
+                Diag.i("held: repeat step " + (up ? "up" : "down"));
+                engine.keyPressAsync(up ? 1 : -1);
                 showPanelSoon();
                 handler.postDelayed(this, REPEAT_EVERY_MS);
             }
@@ -193,7 +194,7 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
     /** While held, one step this often. */
     private static final long REPEAT_EVERY_MS = 150;
     /** Never repeat for longer than this, in case a release is lost. */
-    private static final long MAX_HOLD_MS = 8000;
+    private static final long MAX_HOLD_MS = 5000;
     /** A second press of the same button within this time of the last press is a bounce. */
     private static final long BOUNCE_MS = 50;
     private long lastUpPressAt;
@@ -205,6 +206,11 @@ public class KeyService extends AccessibilityService implements VolumeEngine.Lis
     /** The phone's audio mode (normal, call, ringing), kept up to date without asking each press. */
     private volatile int audioMode = AudioManager.MODE_NORMAL;
     private Object modeListener;
+
+    private boolean screenOn() {
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm == null || pm.isInteractive();
+    }
 
     private boolean shouldHandle() {
         if (!Prefs.enabled(this)) return false;

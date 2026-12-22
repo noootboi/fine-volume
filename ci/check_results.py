@@ -13,6 +13,7 @@ REQUIRED = [
     "smooth_step_changes", "bounce_is_one_step", "slightly_long_press_is_one_step",
     "works_beside_other_gain_app", "even_steps_beside_other_gain_app", "no_jump_beside_other_gain_app",
     "whats_new_shown", "holding_repeats", "real_version_number", "release_bounce_is_one_step",
+    "phone_own_step_on_press_counted_once", "held_press_with_phone_steps_no_drift",
 ]
 r = json.load(open(sys.argv[1]))
 # Compared with the previous release only when both were fully measured

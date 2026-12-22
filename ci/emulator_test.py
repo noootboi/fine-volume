@@ -666,6 +666,67 @@ def main():
     results["echo"] = echo
     note("phone nudges the step after a press: %s" % echo)
 
+    # Like Raymond's Motorola on Android 17: the phone also moves its own step by one for
+    # each button press the app takes, at a slightly different moment. Every press must
+    # still move the fine level exactly once, and the phone's step must end up back where
+    # the app wants it, never counted as a separate change.
+    time.sleep(2)
+    own = []
+    delays = [0.0, 0.1, 0.3, 0.6, 0.9]
+    plan = ["UP"] * 5 + ["DOWN"] * 5 + ["UP", "DOWN"] * 3
+    for i, d in enumerate(plan):
+        before = last_level()
+        mark = logcat_len()
+        key("KEYCODE_VOLUME_" + d)
+        time.sleep(delays[i % len(delays)])
+        sh("media volume --stream 3 --adj " + ("raise" if d == "UP" else "lower"))
+        time.sleep(2.4)
+        after = last_level()
+        lines = logcat_since(mark)
+        if before and after:
+            want = before[0] + (before[5] if d == "UP" else -before[5])
+            want = max(0, min(before[1], want))
+            phone = phone_music_index()
+            own.append({"dir": d, "echo_after_s": delays[i % len(delays)],
+                        "level_before": before[0], "level_after": after[0], "wanted": want,
+                        "app_step": after[2], "phone_step": phone,
+                        "outside": any("outside change" in l for l in lines),
+                        "seen": any("moved its own step" in l for l in lines)})
+    results["phone_own_step"] = own
+    note("phone moves its own step on each press: %s" % [(o["dir"][0], o["echo_after_s"], o["level_before"], o["level_after"], o["app_step"], o["phone_step"], o["outside"]) for o in own])
+    results["checks"]["phone_own_step_on_press_counted_once"] = len(own) == len(plan) and all(
+        o["level_after"] == o["wanted"] and o["app_step"] == o["phone_step"] and not o["outside"]
+        for o in own)
+
+    # The same while a button is held: the phone keeps moving its own step as well. The fine
+    # level must move only by the app's own repeats, and the phone's step must not drift.
+    before = last_level()
+    mark = logcat_len()
+    c = KEY_CODES["KEYCODE_VOLUME_UP"] if KEY_MODE["mode"] == "uinput" else None
+    if c is not None and before:
+        if before[0] > before[1] // 2:
+            key("KEYCODE_VOLUME_DOWN", 8)
+            time.sleep(2)
+            before = last_level()
+            mark = logcat_len()
+        uinput_send({"id": 1, "command": "inject", "events": [1, c, 1, 0, 0, 0]})
+        for _ in range(4):
+            time.sleep(0.3)
+            sh("media volume --stream 3 --adj raise")
+        uinput_send({"id": 1, "command": "inject", "events": [1, c, 0, 0, 0, 0]})
+        time.sleep(2.5)
+        after = last_level()
+        lines = logcat_since(mark)
+        moves = sum(1 for l in lines if " key volume up pressed repeat=0" in l or "held: repeat step up" in l)
+        wanted = min(before[1], before[0] + moves * before[5])
+        phone = phone_music_index()
+        held = {"level_before": before[0], "level_after": after[0] if after else None,
+                "app_moves": moves, "wanted": wanted, "app_step": after[2] if after else None,
+                "phone_step": phone, "outside": any("outside change" in l for l in lines)}
+        note("held press while the phone moves its own step: %s" % held)
+        results["checks"]["held_press_with_phone_steps_no_drift"] = bool(after) and (
+            after[0] == wanted and after[2] == phone and not held["outside"] and moves >= 2)
+
     # Someone else changes the volume well after the last press (the stock panel)
     time.sleep(2)
     mark = logcat_len()

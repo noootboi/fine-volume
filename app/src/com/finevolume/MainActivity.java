@@ -34,13 +34,11 @@ import java.util.Locale;
 public class MainActivity extends Activity implements VolumeEngine.Listener {
     /** What changed in this version, shown once on the first open after an update. */
     static final String[] WHATS_NEW = {
+        "Fixed: one press could jump several steps. Your phone also moves its own volume step on each press; Fine Volume now counts that as part of the same press and puts its own step back, so every press moves exactly one step.",
+        "Holding a button no longer lets the phone's own steps add up, and holding stops when the screen turns off.",
+        "Copy report now lists other apps that can also catch the volume buttons.",
         "Rebuilt from the ground up: smaller, faster, and lighter on the battery, with every feature you asked for kept.",
-        "One gain on your phone's whole sound, always on; only its amount changes. When your phone's own step has to move, the gain carries the sound across, so the change is smooth.",
-        "Each press changes the loudness by the same amount, up or down, with music playing or not. Choose the number of steps and how many each press moves under Steps.",
-        "One press is one step: a bouncing button or a slightly long press moves one step. Hold a button for more than half a second to keep moving.",
-        "Works alongside another equaliser or volume app, and says so on this screen.",
         "Turning Fine Volume on never starts louder than your phone's volume, and the volume bar follows your finger without lagging.",
-        "The Shizuku button is gone: nothing needs it any more, so the app asks for fewer permissions.",
     };
 
     private VolumeEngine engine;

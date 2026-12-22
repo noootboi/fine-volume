@@ -40,6 +40,16 @@ final class VolumeEngine {
     private static final long DEVICE_SETTLE_MS = 250;
     /** A ±1 step change this soon after this app's own is the phone adjusting it. */
     private static final long NUDGE_WINDOW_MS = 1200;
+    /**
+     * Some phones (Raymond's Motorola on Android 17) also move their own step by one for a
+     * volume button press that this app took. A step change this soon after a press, in
+     * the press's direction, is part of that press, not a separate change.
+     */
+    private static final long KEY_ECHO_WINDOW_MS = 1500;
+    /** After a button press the phone's step is read again at these times, so its own
+     *  move is undone within a moment instead of whenever Android sends a notice. */
+    private static final long[] KEY_CHECKS_MS = {40, 120, 250, 450, 750, 1100, 1500};
+    private static final Object KEY_CHECK = new Object();
 
     interface Listener {
         void onVolumeChanged();
@@ -81,6 +91,10 @@ final class VolumeEngine {
     private volatile float[] curve;
     private volatile boolean volumeAtDevice;
     private volatile int outputType = -1;
+
+    // Set by the button service, read on the worker
+    private volatile long lastUpKeyAt;
+    private volatile long lastDownKeyAt;
 
     // Worker thread only
     private int expectedStep = -1;
@@ -146,6 +160,28 @@ final class VolumeEngine {
     }
 
     // ---- Asking for changes (any thread) --------------------------------------------------
+
+    /**
+     * A volume button press (not the app's own + and - buttons): one press, plus quick
+     * checks for the phone moving its own step for the same press.
+     */
+    void keyPressAsync(int dir) {
+        if (dir > 0) lastUpKeyAt = SystemClock.uptimeMillis();
+        else lastDownKeyAt = SystemClock.uptimeMillis();
+        pressAsync(dir);
+        worker.removeCallbacksAndMessages(KEY_CHECK);
+        long now = SystemClock.uptimeMillis();
+        for (long d : KEY_CHECKS_MS) {
+            worker.postAtTime(new Runnable() {
+                @Override
+                public void run() {
+                    if (!active) return;
+                    int idx = stockIndex();
+                    if (idx != expectedStep) outsideChange(idx);
+                }
+            }, KEY_CHECK, now + d);
+        }
+    }
 
     /** Presses that arrive while a change is still running are added together. */
     void pressAsync(int presses) {
@@ -389,8 +425,17 @@ final class VolumeEngine {
     private void press(int presses) {
         if (!active) return;
         int idx = stockIndex();
-        // The phone's step moved without this app (a new output, another app)
-        if (idx != expectedStep) outsideChange(idx);
+        if (idx != expectedStep) {
+            if (isKeyEcho(idx)) {
+                // The phone already took its own step for this press: this press moves the
+                // fine level once, from wherever the phone's step is now
+                Diag.i("phone moved its own step to " + idx + " for this press (app had "
+                        + expectedStep + "); counted once");
+            } else {
+                // The phone's step moved without this app (a new output, another app)
+                outsideChange(idx);
+            }
+        }
         setLevel(math().afterPresses(level(), presses));
     }
 
@@ -430,6 +475,17 @@ final class VolumeEngine {
         }, SAVE, SystemClock.uptimeMillis() + SAVE_DELAY_MS);
     }
 
+    /**
+     * True if the phone's step at idx is the phone's own move for the last button press:
+     * soon after a press of that button, at most three steps away from this app's, in the press's direction.
+     */
+    private boolean isKeyEcho(int idx) {
+        int d = idx - expectedStep;
+        if (expectedStep < 0 || d == 0 || Math.abs(d) > 3) return false;
+        long keyAt = d > 0 ? lastUpKeyAt : lastDownKeyAt;
+        return keyAt != 0 && SystemClock.uptimeMillis() - keyAt < KEY_ECHO_WINDOW_MS;
+    }
+
     /** Someone else (the stock panel, a headset, Bluetooth) moved the phone's step. */
     private void outsideChange(int idx) {
         int lvl = level();
@@ -440,6 +496,17 @@ final class VolumeEngine {
             Diag.i("phone moved the step to " + idx + " right after this app set " + expectedStep
                     + "; keeping level " + lvl);
             keepLevelAt(idx);
+            saveSoon();
+            logState();
+            notifyListeners();
+            return;
+        }
+        if (lvl > 0 && isKeyEcho(idx)) {
+            // The phone moved its own step for a button press this app already counted:
+            // keep the fine level (play it at this step, or put this app's step back)
+            Diag.i("phone moved its own step to " + idx + " for the last press (app had "
+                    + expectedStep + "); keeping level " + lvl);
+            undoPhoneStep(idx);
             saveSoon();
             logState();
             notifyListeners();
@@ -465,7 +532,9 @@ final class VolumeEngine {
     private void keepLevelAt(int idx) {
         LevelMath m = math();
         expectedStep = idx;
-        if (idx >= m.stepFor(level) && idx > 0) {
+        // Play the level at this step if the gain can reach it (a step too high may need
+        // more cut than the effect has)
+        if (idx >= m.stepFor(level) && idx > 0 && m.targetDb(level) - m.curve[idx] >= -m.maxCut) {
             rampTo(m.gainDb(level, idx), RAMP_TICKS);
         } else if (!reasserted) {
             reasserted = true;
@@ -481,6 +550,22 @@ final class VolumeEngine {
         } else {
             Diag.i("phone keeps step " + idx + "; keeping level " + level);
             rampTo(m.gainDb(level, idx), RAMP_TICKS);
+        }
+    }
+
+    /**
+     * The phone moved its own step for a press this app already counted: glide back to this
+     * app's step for the same level, so the phone's step never drifts away from the level.
+     */
+    private void undoPhoneStep(int idx) {
+        LevelMath m = math();
+        int want = m.stepFor(level);
+        expectedStep = want;
+        crossTo(m, idx, want, m.gainDb(level, want));
+        int got = stockIndex();
+        if (got != want) {
+            Diag.i("phone kept step " + got + " instead of " + want + "; keeping level " + level);
+            keepLevelAt(got);
         }
     }
 
@@ -677,6 +762,21 @@ final class VolumeEngine {
         b.append("global: ").append(e == null ? "none" : e.name() + " enabled=" + e.enabled()
                 + " control=" + e.hasControl()).append('\n');
         b.append("status: ").append(status).append('\n');
+        // Other apps that can also catch the volume buttons
+        try {
+            android.view.accessibility.AccessibilityManager acc =
+                    (android.view.accessibility.AccessibilityManager) ctx.getSystemService(Context.ACCESSIBILITY_SERVICE);
+            StringBuilder others = new StringBuilder();
+            for (android.accessibilityservice.AccessibilityServiceInfo i : acc.getEnabledAccessibilityServiceList(
+                    android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+                if (i.getId() == null || i.getId().startsWith(ctx.getPackageName() + "/")) continue;
+                boolean keys = (i.getCapabilities()
+                        & android.accessibilityservice.AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS) != 0;
+                others.append(' ').append(i.getId()).append(keys ? "(keys)" : "");
+            }
+            b.append("other accessibility services:").append(others.length() == 0 ? " none" : others).append('\n');
+        } catch (RuntimeException ignored) {
+        }
         b.append("-- players --\n");
         for (String line : run("/system/bin/dumpsys", "audio")) {
             if (!line.contains("AudioPlaybackConfiguration piid:") || line.contains("state:released")) continue;
