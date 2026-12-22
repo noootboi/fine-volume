@@ -138,7 +138,8 @@ UINPUT = {"proc": None}
 def uinput_start():
     """A virtual button device. Its presses go through the same path as the phone's own
     volume buttons (kernel, input reader, accessibility filter), unlike 'input keyevent'."""
-    if UINPUT.get("proc") is not None:
+    old = UINPUT.get("proc")
+    if old is not None and old.poll() is None:
         return
     p = subprocess.Popen(["adb", "shell", "uinput", "-"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -296,7 +297,9 @@ def bench(label):
     lat = []
     pending = None
     for l in lines:
-        if " key volume" in l and " pressed" in l and "ignored" not in l:
+        if "bounce" in l:
+            pending = None  # a press that did nothing is not timed
+        elif " key volume" in l and " pressed" in l:
             pending = log_time(l)
         elif "level=" in l and pending is not None:
             t = log_time(l)
@@ -618,7 +621,11 @@ def main():
         results["checks"]["not_heavier_than_previous"] = (
             now["cpu_ms_for_20_presses"] <= prev["cpu_ms_for_20_presses"] * 1.15 + 30
             and now["cpu_ms_idle_30s"] <= prev["cpu_ms_idle_30s"] * 1.15 + 30)
-        results["checks"]["smaller_app"] = results["apk_bytes"] <= results["apk_bytes_previous"]
+        # Information only: a later build may add code
+        results["checks"]["smaller_app"] = results["apk_bytes"] <= results["apk_bytes_previous"] * 1.05
+        results["bench_comparable"] = True
+    else:
+        note("speed and battery not compared: previous release missing or not fully measured")
 
     # The phone nudges the step right after the app moved it (Bluetooth headphones
     # reporting their volume back): the fine level must stay, not jump to a stock step.

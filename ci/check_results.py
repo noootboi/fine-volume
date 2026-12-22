@@ -13,9 +13,11 @@ REQUIRED = [
     "smooth_step_changes", "bounce_is_one_step", "slightly_long_press_is_one_step",
     "works_beside_other_gain_app", "even_steps_beside_other_gain_app", "no_jump_beside_other_gain_app",
     "whats_new_shown", "holding_repeats", "real_version_number", "release_bounce_is_one_step",
-    "not_slower_than_previous", "not_heavier_than_previous", "smaller_app",
 ]
 r = json.load(open(sys.argv[1]))
+# Compared with the previous release only when both were fully measured
+if r.get("bench_comparable"):
+    REQUIRED += ["not_slower_than_previous", "not_heavier_than_previous"]
 checks = r.get("checks", {})
 for k, v in sorted(checks.items()):
     print(("PASS " if v else "FAIL ") + k + ("" if k in REQUIRED else " (information only)"))

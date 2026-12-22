@@ -39,6 +39,7 @@ public class MainActivity extends Activity implements VolumeEngine.Listener {
         "Each press changes the loudness by the same amount, up or down, with music playing or not. Choose the number of steps and how many each press moves under Steps.",
         "One press is one step: a bouncing button or a slightly long press moves one step. Hold a button for more than half a second to keep moving.",
         "Works alongside another equaliser or volume app, and says so on this screen.",
+        "Turning Fine Volume on never starts louder than your phone's volume, and the volume bar follows your finger without lagging.",
         "The Shizuku button is gone: nothing needs it any more, so the app asks for fewer permissions.",
     };
 

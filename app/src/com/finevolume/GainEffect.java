@@ -33,6 +33,11 @@ final class GainEffect {
     private final AudioEffect effect;
     private float lastDb = Float.NaN;
     private boolean warned;
+    /** Kept up to date by the effect's own notices, so a change needs no extra question. */
+    private volatile boolean control = true;
+    private int setsSinceCheck;
+    private short eqMin;
+    private short eqBands;
 
     private GainEffect(int kind, AudioEffect effect, float maxCutDb) {
         this.kind = kind;
@@ -52,9 +57,11 @@ final class GainEffect {
         if (g == null) g = equaliser();
         if (g != null && lost != null) {
             final GainEffect made = g;
+            made.control = made.hasControl();
             g.effect.setControlStatusListener(new AudioEffect.OnControlStatusChangeListener() {
                 @Override
                 public void onControlStatusChange(AudioEffect e, boolean granted) {
+                    made.control = granted;
                     if (!granted) lost.onLost(made);
                 }
             });
@@ -109,7 +116,10 @@ final class GainEffect {
             eq.setEnabled(true);
             float range = -eq.getBandLevelRange()[0] / 100f;
             Diag.i("system-wide equaliser ready, range " + Math.round(range) + " dB");
-            return new GainEffect(EQUALISER, eq, Math.max(3f, range / EQ_COMP));
+            GainEffect g = new GainEffect(EQUALISER, eq, Math.max(3f, range / EQ_COMP));
+            g.eqMin = eq.getBandLevelRange()[0];
+            g.eqBands = eq.getNumberOfBands();
+            return g;
         } catch (Throwable t) {
             Diag.w("equaliser unavailable on the whole output: " + t);
             return null;
@@ -121,7 +131,7 @@ final class GainEffect {
         float g = db < -0.05f ? db : 0f;
         if (g == lastDb) return;
         try {
-            if (!effect.hasControl()) {
+            if (!control) {
                 if (!warned) {
                     warned = true;
                     Diag.w("no control of the " + name() + "; the gain may not apply");
@@ -136,23 +146,24 @@ final class GainEffect {
                     ((LoudnessEnhancer) effect).setTargetGain(Math.round(g * 100f));
                     break;
                 default:
-                    setEqualiser((Equalizer) effect, g);
+                    setEqualiser(g);
             }
-            // Always on: at 0 dB on the phone's own steps, never switched off
-            if (!effect.getEnabled()) effect.setEnabled(true);
+            // Always on: at 0 dB on the phone's own steps, never switched off. Checked now
+            // and then, not on every 10 ms change
+            if (setsSinceCheck++ % 64 == 0 && !effect.getEnabled()) effect.setEnabled(true);
             lastDb = g;
         } catch (RuntimeException ex) {
             Diag.w("gain change failed: " + ex);
         }
     }
 
-    private static void setEqualiser(Equalizer q, float g) {
-        short[] range = q.getBandLevelRange();
-        short lvl = (short) Math.max(range[0], Math.min(0, Math.round(g * EQ_COMP * 100f)));
+    private void setEqualiser(float g) {
+        Equalizer q = (Equalizer) effect;
+        short lvl = (short) Math.max(eqMin, Math.min(0, Math.round(g * EQ_COMP * 100f)));
         // Every band in one call, so no half-changed shape is heard
         Equalizer.Settings st = new Equalizer.Settings();
         st.curPreset = -1;
-        st.numBands = q.getNumberOfBands();
+        st.numBands = eqBands;
         st.bandLevels = new short[st.numBands];
         for (int b = 0; b < st.numBands; b++) st.bandLevels[b] = lvl;
         try {

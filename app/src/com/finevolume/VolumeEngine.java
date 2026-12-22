@@ -62,6 +62,15 @@ final class VolumeEngine {
     private final Handler worker;
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<Listener>();
     private final AtomicInteger pendingPresses = new AtomicInteger();
+    private static final int NO_LEVEL = Integer.MIN_VALUE;
+    private final AtomicInteger pendingLevel = new AtomicInteger(NO_LEVEL);
+    private static final AudioAttributes MEDIA =
+            new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
+    /** How often the output (speaker, headphones) is looked up again, at most. */
+    private static final long OUTPUT_CHECK_MS = 2000;
+    /** The level is saved this long after the last change, not on every press. */
+    private static final long SAVE_DELAY_MS = 1000;
+    private static final Object SAVE = new Object();
 
     // Written only on the worker thread; read anywhere
     private volatile boolean active;
@@ -79,6 +88,10 @@ final class VolumeEngine {
     private boolean reasserted;
     private boolean gainRefused;
     private int retries;
+    private LevelMath math;
+    private int minStep = -1;
+    private int maxStep = -1;
+    private long outputCheckedAt;
 
     private VolumeEngine(Context c) {
         ctx = c;
@@ -146,11 +159,23 @@ final class VolumeEngine {
         });
     }
 
-    void setLevelAsync(final int lvl) {
+    /** Only the newest level counts: a slider drag never queues up old positions. */
+    void setLevelAsync(int lvl) {
+        if (pendingLevel.getAndSet(lvl) != NO_LEVEL) return;
         worker.post(new Runnable() {
             @Override
             public void run() {
-                if (active) setLevel(lvl);
+                int l = pendingLevel.getAndSet(NO_LEVEL);
+                if (l == NO_LEVEL) return;
+                if (active) {
+                    setLevel(l);
+                } else {
+                    // While off, the slider moves the phone's own step
+                    LevelMath m = math();
+                    setStockIndex(m.stepFor(LevelMath.clamp(l, 0, m.total)));
+                    level = m.levelAtOrBelow(stockIndex());
+                    notifyListeners();
+                }
             }
         });
     }
@@ -160,7 +185,8 @@ final class VolumeEngine {
             @Override
             public void run() {
                 int oldTotal = total();
-                int cur = level();
+                // While off, the fine level kept for next time, not the phone's step
+                int cur = active ? level() : Math.max(0, Prefs.level(ctx));
                 Prefs.setSteps(ctx, newTotal, newPerPress);
                 int lvl = LevelMath.rescale(cur, oldTotal, total(), perPress());
                 if (active) setLevel(lvl);
@@ -242,13 +268,17 @@ final class VolumeEngine {
         expectedStep = idx;
         LevelMath m = math();
         int saved = Prefs.level(ctx);
-        int lvl = saved >= 0 ? LevelMath.clamp(saved, 0, m.total) : m.onGrid(m.levelAtOrBelow(idx));
+        // The saved fine level only if the phone is still on its step; if the volume was
+        // changed while the app was off, start from the phone's step (never louder)
+        int lvl = saved >= 0 && saved <= m.total && m.stepFor(saved) == idx
+                ? saved : m.onGrid(m.levelAtOrBelow(idx));
         Diag.i("started, level " + lvl + " of " + m.total + ", phone step " + idx);
         setLevel(lvl);
     }
 
     private void stop() {
         if (!active) return;
+        worker.removeCallbacksAndMessages(SAVE);
         Prefs.setLevel(ctx, level());
         active = false;
         worker.removeCallbacksAndMessages(RETRY);
@@ -268,6 +298,9 @@ final class VolumeEngine {
     private void makeEffect() {
         GainEffect old = effect;
         if (old != null) old.release();
+        // With no effect, or a new one, nothing is cut yet
+        gain = 0f;
+        math = null;
         effect = GainEffect.create(gainRefused, new GainEffect.LostListener() {
             @Override
             public void onLost(final GainEffect lost) {
@@ -278,8 +311,9 @@ final class VolumeEngine {
                         // Another app took the gain effect: use another effect at once
                         Diag.w("another app took the system-wide gain effect; switching");
                         gainRefused = true;
+                        float want = gain;
                         makeEffect();
-                        applyGain(gain);
+                        rampTo(want, RAMP_TICKS);
                         notifyListeners();
                     }
                 });
@@ -346,9 +380,19 @@ final class VolumeEngine {
                 keepLevelAt(got);
             }
         }
-        Prefs.setLevel(ctx, level);
+        saveSoon();
         logState();
         notifyListeners();
+    }
+
+    private void saveSoon() {
+        worker.removeCallbacksAndMessages(SAVE);
+        worker.postAtTime(new Runnable() {
+            @Override
+            public void run() {
+                if (active) Prefs.setLevel(ctx, level);
+            }
+        }, SAVE, SystemClock.uptimeMillis() + SAVE_DELAY_MS);
     }
 
     /** Someone else (the stock panel, a headset, Bluetooth) moved the phone's step. */
@@ -361,7 +405,7 @@ final class VolumeEngine {
             Diag.i("phone moved the step to " + idx + " right after this app set " + expectedStep
                     + "; keeping level " + lvl);
             keepLevelAt(idx);
-            Prefs.setLevel(ctx, level);
+            saveSoon();
             logState();
             notifyListeners();
             return;
@@ -373,7 +417,7 @@ final class VolumeEngine {
         // moving by the same amount
         level = m.onGrid(m.levelAtOrBelow(idx));
         rampTo(m.gainDb(level, idx), RAMP_TICKS);
-        Prefs.setLevel(ctx, level);
+        saveSoon();
         logState();
         notifyListeners();
     }
@@ -416,10 +460,10 @@ final class VolumeEngine {
             // The headphones apply the step themselves, after a delay of their own: never let
             // the sound jump up, at the cost of a short dip
             if (to > from) {
-                rampTo(toGain - (m.curve[to] - m.curve[from]), RAMP_TICKS);
+                // At the old step the new gain plays one step-gap quieter, never louder
+                rampTo(toGain, RAMP_TICKS);
                 SystemClock.sleep(DEVICE_SETTLE_MS);
                 setStockIndex(to);
-                rampTo(toGain, RAMP_TICKS);
             } else {
                 setStockIndex(to);
                 SystemClock.sleep(DEVICE_SETTLE_MS);
@@ -429,9 +473,13 @@ final class VolumeEngine {
         }
         LevelMath.Crossing c = LevelMath.crossing(gain, toGain, m.curve[from], m.curve[to],
                 CROSS_TICKS, DOWN_WAIT_TICKS, e.slow() ? UP_LEAD_TICKS : 0);
+        boolean up = to > from;
         for (int i = 0; i < c.gainDb.length; i++) {
-            if (i == c.stepAt) setStockIndex(to);
+            // Going up the gain drops before the step rises, going down the step drops
+            // first: between the two calls the sound can only be a little quieter
+            if (i == c.stepAt && !up) setStockIndex(to);
             applyGain(c.gainDb[i]);
+            if (i == c.stepAt && up) setStockIndex(to);
             if (i < c.gainDb.length - 1) SystemClock.sleep(TICK_MS);
         }
     }
@@ -452,9 +500,10 @@ final class VolumeEngine {
     }
 
     private void applyGain(float db) {
-        gain = db;
         GainEffect e = effect;
-        if (e != null) e.set(db);
+        if (e == null) return; // nothing is cut without an effect; gain stays 0
+        gain = db;
+        e.set(db);
     }
 
     private void setStockIndex(int idx) {
@@ -471,15 +520,24 @@ final class VolumeEngine {
     private void logState() {
         Diag.i(String.format(Locale.US,
                 "level=%d/%d step=%d cut=%.2fdB phoneStep=%d per=%d max=%d",
-                level, total(), expectedStep, gain, stockIndex(), perPress(), stockMax()));
+                level, total(), expectedStep, gain, stockIndex(), perPress(),
+                maxStep > 0 ? maxStep : stockMax()));
     }
 
     // ---- The phone's own loudness per step ------------------------------------------------
 
+    /** Kept until the curve, the step settings or the effect change. */
     private LevelMath math() {
+        float[] c = curve();
+        int t = total(), k = perPress();
         GainEffect e = effect;
-        return new LevelMath(curve(), total(), perPress(), am.getStreamMinVolume(STREAM),
-                e != null ? e.maxCutDb : 60f);
+        float cut = e != null ? e.maxCutDb : 60f;
+        LevelMath m = math;
+        if (m != null && m.curve == c && m.total == t && m.perPress == k && m.maxCut == cut) return m;
+        if (minStep < 0) minStep = am.getStreamMinVolume(STREAM);
+        m = new LevelMath(c, t, k, minStep, cut);
+        math = m;
+        return m;
     }
 
     /**
@@ -488,10 +546,14 @@ final class VolumeEngine {
      * the headphones do the volume) the speaker's curve is used, and failing that an even one.
      */
     private float[] curve() {
-        int out = currentOutput();
         float[] c = curve;
+        long now = SystemClock.uptimeMillis();
+        if (c != null && now - outputCheckedAt < OUTPUT_CHECK_MS) return c;
+        int out = currentOutput();
+        outputCheckedAt = now;
         if (c != null && out == outputType) return c;
         int max = stockMax();
+        maxStep = max;
         c = readCurve(out, max);
         volumeAtDevice = c == null && out != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
         if (c == null) c = readCurve(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, max);
@@ -524,8 +586,7 @@ final class VolumeEngine {
     /** Where media plays now (the speaker, headphones, Bluetooth). */
     private int currentOutput() {
         try {
-            List<AudioDeviceInfo> route = am.getAudioDevicesForAttributes(
-                    new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build());
+            List<AudioDeviceInfo> route = am.getAudioDevicesForAttributes(MEDIA);
             if (route != null && !route.isEmpty()) return route.get(0).getType();
         } catch (RuntimeException ignored) {
         }

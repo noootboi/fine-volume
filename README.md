@@ -58,11 +58,11 @@ adb shell settings put secure accessibility_enabled 1
 
 ## If it makes no difference
 
-The default mode, **All apps**, attaches the effect to the phone's whole sound output. Some
-phones ignore effects there. Use **Play test tone** and move the volume bar: if the in-between
-steps sound the same, switch to **Only music apps that ask for sound effects**. That works
-with players that announce their sound to effect apps (many music players do; some, such as
-YouTube, don't).
+The gain sits on the phone's whole sound output. Use **Play test tone** and move the volume
+bar: the in-between levels should sound different. If they don't, check **Sound effect** on
+the main screen. If another equaliser or sound app holds the phone's gain effect, Fine Volume
+uses a plain gain instead; if steps are uneven, turn that app's effects off, then tap
+**Copy report** and send it to me.
 
 ## Limits
 
