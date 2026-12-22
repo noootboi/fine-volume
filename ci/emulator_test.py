@@ -674,8 +674,19 @@ def main():
     own = []
     # A negative delay: the phone moves its step just before the press reaches the app
     delays = [0.0, 0.1, -1, 0.3, 0.6]
-    plan = ["UP"] * 5 + ["DOWN"] * 5 + ["UP", "DOWN"] * 3
+    base = ["UP"] * 5 + ["DOWN"] * 5 + ["UP", "DOWN"] * 3
+    # Low volume first, then the middle and the top of the range, where one press can
+    # cross a phone step or stay within one
+    plan = base + ["GOTO_MID"] + base + ["GOTO_TOP"] + ["DOWN"] * 3 + ["UP"] * 3
     for i, d in enumerate(plan):
+        if d.startswith("GOTO"):
+            st = last_level()
+            if st:
+                goal = st[1] // 2 if d == "GOTO_MID" else st[1] - st[5] * 3
+                n = (goal - st[0]) // st[5]
+                key("KEYCODE_VOLUME_" + ("UP" if n > 0 else "DOWN"), abs(n))
+                time.sleep(3)
+            continue
         before = last_level()
         mark = logcat_len()
         adj = "media volume --stream 3 --adj " + ("raise" if d == "UP" else "lower")
@@ -700,7 +711,7 @@ def main():
                         "seen": any("moved its own step" in l for l in lines)})
     results["phone_own_step"] = own
     note("phone moves its own step on each press: %s" % [(o["dir"][0], o["echo_after_s"], o["level_before"], o["level_after"], o["app_step"], o["phone_step"], o["outside"]) for o in own])
-    results["checks"]["phone_own_step_on_press_counted_once"] = len(own) == len(plan) and all(
+    results["checks"]["phone_own_step_on_press_counted_once"] = len(own) == len([p for p in plan if not p.startswith("GOTO")]) and all(
         o["level_after"] == o["wanted"] and o["app_step"] == o["phone_step"] and not o["outside"]
         for o in own)
 
